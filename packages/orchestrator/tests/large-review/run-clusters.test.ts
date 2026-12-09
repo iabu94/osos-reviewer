@@ -87,4 +87,22 @@ describe("reviewClusters", () => {
     });
     expect(out.map((o) => o.status)).toEqual(["reviewed", "skipped", "skipped"]);
   });
+
+  it("does not start a retry attempt past the deadline", async () => {
+    let t = 0;
+    let n = 0;
+    const out = await reviewClusters({
+      clusters: [mkCluster("a")],
+      concurrency: 1,
+      deadlineAt: 100,
+      now: () => t,
+      reviewOne: async () => {
+        n++;
+        t = 150;
+        throw new Error("boom");
+      },
+    });
+    expect(n).toBe(1);
+    expect(out[0]).toMatchObject({ status: "failed", error: "boom" });
+  });
 });

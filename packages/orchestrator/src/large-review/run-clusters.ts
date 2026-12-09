@@ -18,6 +18,10 @@ export async function reviewClusters(opts: {
   async function runOne(cluster: Cluster): Promise<ClusterOutcome> {
     let lastError: unknown;
     for (let attempt = 0; attempt < 2; attempt++) {
+      if (attempt > 0 && now() >= opts.deadlineAt) {
+        opts.log?.(`cluster ${cluster.name} retry skipped: deadline reached`);
+        break;
+      }
       try {
         return { cluster, status: "reviewed", report: await opts.reviewOne(cluster) };
       } catch (e) {

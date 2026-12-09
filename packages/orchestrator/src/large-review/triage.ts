@@ -162,6 +162,8 @@ export function triageDiff(diff: string): TriageResult {
   return { reviewable, excluded };
 }
 
+const truncMarker = (omitted: number): string => `[diff truncated: ${omitted} hunk(s) omitted]\n`;
+
 export function truncateAtHunks(
   fileDiff: string,
   maxChars: number,
@@ -169,25 +171,31 @@ export function truncateAtHunks(
   if (fileDiff.length <= maxChars) return { diff: fileDiff, truncated: false };
   const lines = fileDiff.split(/(?<=\n)/);
   const firstHunk = lines.findIndex((l) => l.startsWith("@@"));
-  if (firstHunk === -1) return { diff: cutLines(lines, maxChars), truncated: true };
+  if (firstHunk === -1) {
+    const room = Math.max(0, maxChars - truncMarker(0).length);
+    return { diff: cutLines(lines, room) + truncMarker(0), truncated: true };
+  }
   const header = lines.slice(0, firstHunk).join("");
   const hunks: string[] = [];
   for (const line of lines.slice(firstHunk)) {
     if (line.startsWith("@@")) hunks.push(line);
     else hunks[hunks.length - 1] += line;
   }
+  // Reserve room for the marker (hunks.length has the widest possible count).
+  const budget = Math.max(0, maxChars - truncMarker(hunks.length).length);
   let out = header;
   let kept = 0;
   for (const h of hunks) {
-    if (out.length + h.length > maxChars) break;
+    if (out.length + h.length > budget) break;
     out += h;
     kept++;
   }
   if (kept === 0) {
-    const room = Math.max(0, maxChars - header.length);
+    const room = Math.max(0, budget - header.length);
     out = header + cutLines(hunks[0].split(/(?<=\n)/), room);
+    return { diff: out + truncMarker(hunks.length - 1), truncated: true };
   }
-  return { diff: out, truncated: true };
+  return { diff: out + truncMarker(hunks.length - kept), truncated: true };
 }
 
 function cutLines(lines: string[], max: number): string {

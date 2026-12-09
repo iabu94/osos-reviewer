@@ -108,8 +108,12 @@ function truncate(text: string, max: number): string {
   return `${text.slice(0, max - 1)}…`;
 }
 
+const oneLine = (text: string): string => text.replace(/\s+/g, " ").trim();
+
 /** Joins rows, dropping rows from the end until the section fits; never empty. */
-function fitRows(rows: string[], max: number): string {
+function fitRows(rawRows: string[], max: number): string {
+  // Untrusted text: collapse all whitespace so a row cannot forge headings or extra lines.
+  const rows = rawRows.map(oneLine);
   if (rows.length === 0) return NONE;
   const kept: string[] = [];
   let len = 0;
@@ -128,7 +132,7 @@ async function guarded(fn: () => Promise<string[]>, max: number): Promise<string
     return fitRows(await fn(), max);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    return truncate(`unavailable: ${msg}`, max);
+    return truncate(oneLine(`unavailable: ${msg}`), max);
   }
 }
 

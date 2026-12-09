@@ -154,10 +154,12 @@ describe("truncateAtHunks", () => {
   const h = (n: number) => `@@ -${n} +${n} @@\n-a${n}\n+b${n}\n`;
 
   it("keeps first two whole hunks", () => {
-    const full = header + h(1) + h(2) + h(3);
-    const cap = (header + h(1) + h(2)).length + 2;
+    const full = header + h(1) + h(2) + h(3) + "+" + "z".repeat(200) + "\n";
+    const marker = "[diff truncated: 1 hunk(s) omitted]\n";
+    const cap = (header + h(1) + h(2)).length + marker.length + 2;
     const r = truncateAtHunks(full, cap);
-    expect(r).toEqual({ diff: header + h(1) + h(2), truncated: true });
+    expect(r).toEqual({ diff: header + h(1) + h(2) + marker, truncated: true });
+    expect(r.diff.length).toBeLessThanOrEqual(cap);
   });
 
   it("unchanged under cap", () => {
@@ -166,11 +168,13 @@ describe("truncateAtHunks", () => {
   });
 
   it("cuts first hunk at a line boundary", () => {
-    const big = "@@ -1,5 +1,5 @@\n-aaaa\n-bbbb\n-cccc\n-dddd\n";
+    const big = "@@ -1,5 +1,5 @@\n-aaaa\n" + "-bbbb\n".repeat(40);
     const full = header + big;
-    const cap = header.length + "@@ -1,5 +1,5 @@\n-aaaa\n".length + 3;
+    const marker = "[diff truncated: 0 hunk(s) omitted]\n";
+    const cap = header.length + "@@ -1,5 +1,5 @@\n-aaaa\n".length + marker.length + 3;
     const r = truncateAtHunks(full, cap);
     expect(r.truncated).toBe(true);
-    expect(r.diff).toBe(header + "@@ -1,5 +1,5 @@\n-aaaa\n");
+    expect(r.diff).toBe(header + "@@ -1,5 +1,5 @@\n-aaaa\n" + marker);
+    expect(r.diff.length).toBeLessThanOrEqual(cap);
   });
 });

@@ -130,3 +130,34 @@ describe("buildClusters", () => {
     expect(a.map((c) => c.id)).toEqual(a.map((_, i) => `c${i + 1}`));
   });
 });
+
+describe("buildClusters ordering and naming", () => {
+  it("orders non-misc clusters by best file-kind priority, then path; misc last", () => {
+    const withKind = (path: string, kind: FileDiff["kind"]): FileDiff => ({ ...file(path, 600), kind });
+    const files = [
+      withKind("a1/x/t.ts", "test"),
+      withKind("b2/x/s.ts", "service"),
+      withKind("c3/x/e.ts", "endpoint"),
+      file("d4/x/tiny.ts", 50),
+    ];
+    const clusters = buildClusters({ files, graph: emptyGraph, primaryRepoId: "be", maxChars: 1000 });
+    expect(clusters.map((c) => c.files[0].path)).toEqual([
+      "c3/x/e.ts",
+      "b2/x/s.ts",
+      "a1/x/t.ts",
+      "d4/x/tiny.ts",
+    ]);
+    expect(clusters.map((c) => c.id)).toEqual(["c1", "c2", "c3", "c4"]);
+  });
+
+  it("suffixes split parts of one group with (part k)", () => {
+    const files = [
+      file("src/big/x/a.ts", 600),
+      file("src/big/x/b.ts", 600),
+      file("src/big/y/c.ts", 600),
+      file("src/big/y/d.ts", 600),
+    ];
+    const clusters = buildClusters({ files, graph: emptyGraph, primaryRepoId: "be", maxChars: 1300 });
+    expect(clusters.map((c) => c.name)).toEqual(["src/big (part 1)", "src/big (part 2)"]);
+  });
+});

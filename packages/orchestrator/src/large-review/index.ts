@@ -177,6 +177,7 @@ export async function reviewLarge(input: {
       cluster: c,
       contextPack: await packFor(c),
       clusterNames,
+      totalFiles: triage.reviewable.length,
       primaryWorktree: input.primaryWorktree,
       companionWorktree: input.companionWorktree,
       backendRepoIds,

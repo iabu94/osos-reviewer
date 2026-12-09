@@ -205,8 +205,12 @@ export function buildClusters(opts: {
   }
 
   const parts: FileDiff[][] = [];
+  // Split parts of one group share a name; remember each part's 1-based index.
+  const partNo = new Map<FileDiff[], number>();
   for (const root of [...groups.keys()].sort(cmp)) {
-    parts.push(...splitGroup(groups.get(root)!, maxChars));
+    const split = splitGroup(groups.get(root)!, maxChars);
+    if (split.length > 1) split.forEach((p, k) => partNo.set(p, k + 1));
+    parts.push(...split);
   }
   parts.push(...standalone.map((f) => [f]));
 
@@ -217,9 +221,13 @@ export function buildClusters(opts: {
   const tiny = parts.filter(isTiny).map((p) => p[0]);
   const miscBins = packBySize(tiny.sort((a, b) => cmp(a.path, b.path)), maxChars);
 
-  main.sort((a, b) => cmp(a[0].path, b[0].path));
+  const rank = (p: FileDiff[]) => Math.min(...p.map((f) => KIND_PRIORITY.indexOf(f.kind)));
+  main.sort((a, b) => rank(a) - rank(b) || cmp(a[0].path, b[0].path));
   const ordered: Array<{ name: string; files: FileDiff[] }> = [
-    ...main.map((files) => ({ name: nameFor(files), files })),
+    ...main.map((files) => {
+      const k = partNo.get(files);
+      return { name: k ? `${nameFor(files)} (part ${k})` : nameFor(files), files };
+    }),
     ...miscBins.map((files, i) => ({ name: `misc-${i + 1}`, files })),
   ];
 
