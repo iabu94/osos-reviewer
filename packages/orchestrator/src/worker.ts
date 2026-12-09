@@ -27,6 +27,19 @@ const RETRYABLE_CODES = new Set([
   "github_delivery_failed",
 ]);
 
+const DELIVERY_CODES = new Set(["teams_delivery_failed", "github_delivery_failed"]);
+
+/**
+ * A failed clustered review already retried each cluster, so re-running the whole
+ * review would just repeat the expensive work; only delivery failures retry then.
+ */
+function isRetryable(result: ReviewResult): boolean {
+  const code = result.error?.code;
+  if (!code || !RETRYABLE_CODES.has(code)) return false;
+  if (result.metadata?.largeReview && !DELIVERY_CODES.has(code)) return false;
+  return true;
+}
+
 const TERMINAL_DUPLICATE_STATUSES = new Set([
   "accepted",
   "running",
@@ -143,12 +156,8 @@ export function createReviewWorker(deps: ReviewWorkerDeps): ReviewWorker {
           await deps.buildReviewDeps(prUrl),
         );
 
-        const reviewErrorCode = last.error?.code;
         const retryableReviewFailure =
-          last.status === "failed" &&
-          !!reviewErrorCode &&
-          RETRYABLE_CODES.has(reviewErrorCode) &&
-          attempt < retryMax;
+          last.status === "failed" && isRetryable(last) && attempt < retryMax;
         const shouldPostGithub =
           deps.config.githubReviewDelivery &&
           deps.githubReviewPoster &&
@@ -228,8 +237,7 @@ export function createReviewWorker(deps: ReviewWorkerDeps): ReviewWorker {
         if (last.status === "completed") {
           break;
         }
-        const code = last.error?.code;
-        if (!code || !RETRYABLE_CODES.has(code)) {
+        if (!isRetryable(last)) {
           break;
         }
         if (attempt < retryMax) {

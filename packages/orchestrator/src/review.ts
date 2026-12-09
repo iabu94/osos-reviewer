@@ -22,6 +22,7 @@ import { runClaudeReview } from "./claude.js";
 import type { ReviewLogger } from "./log.js";
 import { parseClaudeReviewOutput } from "./parse-claude.js";
 import { buildReviewPrompt } from "./prompt.js";
+import { formatCoverage } from "./large-review/coverage.js";
 import {
   noReviewableReport,
   reviewLarge,
@@ -506,12 +507,24 @@ export async function runReview(
       };
     }
 
+    // Files filtered out as noise never reach the prompt; name them in the summary (zero tokens).
+    const exclusionCoverage = formatCoverage({
+      totalClusters: 0,
+      reviewedClusters: 0,
+      unreviewedFiles: [],
+      excluded: triage.excluded,
+      truncatedFiles: [],
+    });
+    const report = exclusionCoverage
+      ? { ...claudeOutput.report, summary: `${claudeOutput.report.summary}\n\n${exclusionCoverage}` }
+      : claudeOutput.report;
+
     return {
       reviewId: request.reviewId,
       status: "completed",
       metadata,
       claudeStdout: claude.stdout,
-      report: claudeOutput.report,
+      report,
       diagnostics: claudeOutput.diagnostics,
     };
   } catch (err) {

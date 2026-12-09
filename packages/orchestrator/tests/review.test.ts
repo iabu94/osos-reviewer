@@ -474,6 +474,8 @@ describe("runReview", () => {
     expect(prompt).toContain("+world");
     expect(prompt).not.toContain("lockfileVersion");
     expect(result.metadata?.largeReview).toBeUndefined();
+    expect(result.report?.summary).toContain("Coverage:");
+    expect(result.report?.summary).toContain("package-lock.json");
   });
 
   it("all-noise PR completes without calling Claude", async () => {
