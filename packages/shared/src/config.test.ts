@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { loadConfig } from "./config.js";
+import { ConfigError } from "./errors.js";
 
 const baseEnv = {
   DATABASE_URL: "postgres://review:review@localhost:5432/review",
@@ -174,6 +175,44 @@ describe("loadConfig", () => {
     expect(cfg.reviewRetryMax).toBe(2);
     expect(cfg.githubToken).toBeUndefined();
   });
+
+  it("defaults largeReview settings", () => {
+    expect(loadConfig({ ...baseEnv }).largeReview).toEqual({
+      singlePassMaxChars: 30000,
+      singlePassMaxFiles: 25,
+      clusterMaxChars: 40000,
+      clusterConcurrency: 2,
+      totalTimeoutMs: 900000,
+    });
+  });
+
+  it("reads largeReview settings from env", () => {
+    expect(
+      loadConfig({
+        ...baseEnv,
+        SINGLE_PASS_MAX_CHARS: "1000",
+        SINGLE_PASS_MAX_FILES: "5",
+        CLUSTER_MAX_CHARS: "2000",
+        CLUSTER_CONCURRENCY: "3",
+        REVIEW_TOTAL_TIMEOUT_MS: "60000",
+      }).largeReview,
+    ).toEqual({
+      singlePassMaxChars: 1000,
+      singlePassMaxFiles: 5,
+      clusterMaxChars: 2000,
+      clusterConcurrency: 3,
+      totalTimeoutMs: 60000,
+    });
+  });
+
+  it.each(["abc", "0", "-5", "1.5"])(
+    "throws ConfigError for invalid largeReview value %s",
+    (bad) => {
+      expect(() =>
+        loadConfig({ ...baseEnv, CLUSTER_CONCURRENCY: bad }),
+      ).toThrow(ConfigError);
+    },
+  );
 
   it("githubReviewDelivery defaults from GITHUB_TOKEN and GITHUB_REVIEW_DELIVERY", () => {
     expect(loadConfig({ ...baseEnv, GITHUB_TOKEN: "gh" }).githubReviewDelivery).toBe(

@@ -52,6 +52,13 @@ function baseConfig(databaseUrl: string): AppConfig {
     },
     maxConcurrentReviews: 1,
     reviewRetryMax: 0,
+    largeReview: {
+      singlePassMaxChars: 30000,
+      singlePassMaxFiles: 25,
+      clusterMaxChars: 40000,
+      clusterConcurrency: 2,
+      totalTimeoutMs: 900000,
+    },
   };
 }
 

@@ -20,6 +20,7 @@ export type {
   IndexScope,
   IntegrationMismatch,
   IntegrationMismatchKind,
+  LargeReviewConfig,
   RelationshipType,
   ReusabilityCandidate,
   ReviewDiagnostics,
