@@ -1,3 +1,5 @@
+import type { ReviewReport } from "@osos-reviewer/shared";
+
 export type FileKind =
   | "controller"
   | "endpoint"
@@ -37,4 +39,28 @@ export interface Cluster {
   name: string;
   files: FileDiff[];
   linkedFiles: LinkedFile[];
+}
+
+
+/** Thrown by a cluster reviewer when the Claude call timed out; never retried. */
+export class ClusterTimeoutError extends Error {
+  constructor(message = "Cluster review timed out") {
+    super(message);
+    this.name = "ClusterTimeoutError";
+  }
+}
+
+export interface ClusterOutcome {
+  cluster: Cluster;
+  status: "reviewed" | "failed" | "skipped";
+  report?: ReviewReport;
+  error?: string;
+}
+
+export interface CoverageInfo {
+  totalClusters: number;
+  reviewedClusters: number;
+  unreviewedFiles: string[];
+  excluded: Array<{ path: string; reason: string }>;
+  truncatedFiles: string[];
 }
