@@ -50,6 +50,14 @@ describe("mergeReports", () => {
     expect(r.summary).toBe("2 clusters reviewed, 2 findings.");
     expect(r.findings).toHaveLength(2);
   });
+  it("logs the merge failure message when a log is given", async () => {
+    const runMerge = vi.fn(async () => {
+      throw new Error("merge exploded");
+    });
+    const log = vi.fn();
+    await mergeReports({ outcomes: [reviewed("a"), reviewed("b")], coverage: covFull, runMerge, request, metadata, log });
+    expect(log).toHaveBeenCalledWith(expect.stringContaining("merge exploded"));
+  });
   it("throws when nothing was reviewed", async () => {
     const outcomes: ClusterOutcome[] = [
       { cluster: mkCluster("a"), status: "failed", error: "e" },

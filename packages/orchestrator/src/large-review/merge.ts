@@ -47,6 +47,7 @@ export async function mergeReports(opts: {
   runMerge: (prompt: string) => Promise<ReviewReport>;
   request: ReviewRequest;
   metadata: ReviewMetadata;
+  log?: (msg: string) => void;
 }): Promise<ReviewReport> {
   const reviewed = opts.outcomes.filter((o) => o.status === "reviewed" && o.report);
   if (reviewed.length === 0) {
@@ -79,7 +80,8 @@ export async function mergeReports(opts: {
       }
     }
     result = [...findings, ...added];
-  } catch {
+  } catch (err) {
+    opts.log?.(`merge failed, using fallback summary: ${err instanceof Error ? err.message : String(err)}`);
     summary = `${reviewed.length} clusters reviewed, ${findings.length} findings.`;
   }
   return { summary: withCoverage(summary, opts.coverage), findings: result };

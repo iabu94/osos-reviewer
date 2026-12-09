@@ -220,6 +220,18 @@ The orchestrator builds a structured review prompt (`buildReviewPrompt`), invoke
 
 Allowed tools include read-only `Read` plus the four `mcp__review__*` MCP tools; edit/write/bash tools stay disallowed. Phase 5 smoke only runs unit tests (no live invoke / billing).
 
+## Large PRs
+
+The diff is first triaged: noise (lockfiles, snapshots, `*.d.ts`, minified/generated files, `bin/` `obj/` `dist/`, EF migrations, binaries) is dropped and listed in the summary's coverage note. A PR with only noise completes without a Claude call. Small PRs keep the single Claude call (with the filtered diff). When the reviewable diff exceeds either single-pass threshold **and** the PR index is available (`requireDb`), the review is clustered: related files are grouped, each cluster gets one Claude call with a pre-computed context pack (FE/BE integration, impact, reusability, coding standards), and a final merge call writes the summary and may add cross-cluster findings. Failed or timed-out clusters are retried once (timeouts are not retried) and, if still failing, listed as not reviewed; the review only fails if no cluster succeeds. `metadata.largeReview` records cluster counts.
+
+| Variable | Default | Meaning |
+|----------|---------|---------|
+| `SINGLE_PASS_MAX_CHARS` | `30000` | Reviewable diff chars above which a PR is clustered |
+| `SINGLE_PASS_MAX_FILES` | `25` | Reviewable file count above which a PR is clustered |
+| `CLUSTER_MAX_CHARS` | `40000` | Max diff chars per cluster (larger files are truncated at hunk boundaries) |
+| `CLUSTER_CONCURRENCY` | `2` | Cluster Claude calls run in parallel |
+| `REVIEW_TOTAL_TIMEOUT_MS` | `900000` | Overall deadline; clusters not started by then are reported as not reviewed |
+
 ## Microsoft Teams webhook
 
 Teams messages that mention **ReviewBot** and include a GitHub pull request URL trigger an asynchronous review.

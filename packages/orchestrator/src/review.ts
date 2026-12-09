@@ -22,6 +22,12 @@ import { runClaudeReview } from "./claude.js";
 import type { ReviewLogger } from "./log.js";
 import { parseClaudeReviewOutput } from "./parse-claude.js";
 import { buildReviewPrompt } from "./prompt.js";
+import {
+  noReviewableReport,
+  reviewLarge,
+  shouldUseLargeReview,
+  triageDiff,
+} from "./large-review/index.js";
 
 const REVIEW_ID_RE = /^[A-Za-z0-9_-]+$/;
 
@@ -310,11 +316,39 @@ export async function runReview(
       targetBranch: branches.targetBranch,
     });
     log("review stage: focused diff ready");
+    const triage = triageDiff(diff);
 
+    const metadata: ReviewMetadata = {
+      primaryRepoId: primary.id,
+      primaryBranch: branches.primaryBranch,
+      targetBranch: branches.targetBranch,
+      ticketId,
+      companionRepoId: companion.id,
+      companionBranch: companionResolution.branch,
+      companionUsedFallback: companionResolution.usedFallback,
+      companionReason: companionResolution.reason,
+      worktrees: [...worktrees],
+      diffChars: diff.length,
+      primaryHeadSha: primaryWt.headSha,
+      companionHeadSha: companionWt.headSha,
+    };
+
+    if (triage.reviewable.length === 0) {
+      // Only noise (lockfiles, generated files, ...) changed: nothing to send to Claude.
+      log("review stage: no reviewable files");
+      return {
+        reviewId: request.reviewId,
+        status: "completed",
+        metadata,
+        report: noReviewableReport(triage),
+      };
+    }
+
+    let embedder: ReturnType<typeof createEmbeddingProvider> | null = null;
     if (deps.requireDb) {
       pool = (deps.dbPoolFactory ?? createPool)(deps.config.databaseUrl);
       const index = deps.indexPrDelta ?? indexPrDelta;
-      const embedder = createEmbeddingProvider(deps.config.embedding);
+      embedder = createEmbeddingProvider(deps.config.embedding);
       const targets = [
         {
           repo: primary,
@@ -359,41 +393,70 @@ export async function runReview(
       }
     }
 
-    const metadata: ReviewMetadata = {
-      primaryRepoId: primary.id,
-      primaryBranch: branches.primaryBranch,
-      targetBranch: branches.targetBranch,
-      ticketId,
-      companionRepoId: companion.id,
-      companionBranch: companionResolution.branch,
-      companionUsedFallback: companionResolution.usedFallback,
-      companionReason: companionResolution.reason,
-      worktrees: [...worktrees],
-      diffChars: diff.length,
-      primaryHeadSha: primaryWt.headSha,
-      companionHeadSha: companionWt.headSha,
-    };
-
-    const prompt = buildReviewPrompt({
-      request,
-      metadata,
-      diff,
-      primaryWorktree: primaryWt.worktreePath,
-      companionWorktree: companionWt.worktreePath,
-      backendRepoIds: repoIdsByRole(deps.config, "backend"),
-      frontendRepoIds: repoIdsByRole(deps.config, "frontend"),
-    });
-    log("review stage: run Claude review");
     const runClaude = deps.runClaude ?? runClaudeReview;
-    const claude = await runClaude({
-      prompt,
+    const claudeOpts = {
       claudeCliPath: deps.claudeCliPath,
       mcpServerCommand: deps.mcpServerCommand,
       mcpServerArgs: deps.mcpServerArgs,
       timeoutMs: deps.config.reviewTimeoutMs,
       cwd: primaryWt.worktreePath,
       addDirs: [companionWt.worktreePath],
+    };
+
+    // Clustered review needs the PR index (pool); without it, use the single call.
+    if (pool && embedder && shouldUseLargeReview(triage, deps.config.largeReview)) {
+      log("review stage: run clustered large-PR review");
+      const large = await reviewLarge({
+        request,
+        metadata,
+        config: deps.config,
+        triage,
+        pool,
+        embedder,
+        primaryWorktree: primaryWt.worktreePath,
+        companionWorktree: companionWt.worktreePath,
+        claude: claudeOpts,
+        runClaude,
+        log,
+      });
+      if (large.coverage) {
+        metadata.largeReview = {
+          clusters: large.coverage.totalClusters,
+          reviewedClusters: large.coverage.reviewedClusters,
+          excludedFiles: large.coverage.excluded.length,
+          unreviewedFiles: large.coverage.unreviewedFiles.length,
+        };
+      }
+      if (large.status === "failed") {
+        return {
+          reviewId: request.reviewId,
+          status: "failed",
+          metadata,
+          diagnostics: large.diagnostics,
+          error: large.error,
+        };
+      }
+      return {
+        reviewId: request.reviewId,
+        status: "completed",
+        metadata,
+        report: large.report,
+        diagnostics: large.diagnostics,
+      };
+    }
+
+    const prompt = buildReviewPrompt({
+      request,
+      metadata,
+      // Noise (lockfiles, generated code, ...) is filtered out of the single-pass diff too.
+      diff: triage.reviewable.map((f) => f.diff).join("\n"),
+      primaryWorktree: primaryWt.worktreePath,
+      companionWorktree: companionWt.worktreePath,
+      backendRepoIds: repoIdsByRole(deps.config, "backend"),
+      frontendRepoIds: repoIdsByRole(deps.config, "frontend"),
     });
+    log("review stage: run Claude review");
+    const claude = await runClaude({ ...claudeOpts, prompt });
     log("review stage: Claude review returned");
 
     if (claude.timedOut) {

@@ -6,6 +6,12 @@ export {
   parseReviewReport,
 } from "./review-schema.js";
 export { runReview, parsePrUrl } from "./review.js";
+export {
+  reviewLarge,
+  shouldUseLargeReview,
+  triageDiff,
+} from "./large-review/index.js";
+export type { CoverageInfo, LargeReviewResult, TriageResult } from "./large-review/index.js";
 export type { ReviewDeps, PrBranches } from "./review.js";
 export {
   fetchGithubPullDetails,
