@@ -7,8 +7,9 @@ import type {
 } from "@osos-reviewer/shared";
 import type { Pool } from "pg";
 
+import { endpointKey, endpointRoute, httpCallKey } from "./contract-key.js";
 import { mergePreferPr } from "./merge-scope.js";
-import { httpContractKey, normalizeRoutePath } from "./normalize-route.js";
+import { normalizeRoutePath } from "./normalize-route.js";
 import { lookupSymbols } from "./retrieve.js";
 
 const DEFAULT_MISMATCH_LIMIT = 20;
@@ -63,22 +64,6 @@ function setsEqual(a: Set<string>, b: Set<string>): boolean {
 function typeNamesInSignature(signature: string): string[] {
   const names = signature.match(/\b[A-Z][A-Za-z0-9_]*Dto\b/g) ?? [];
   return [...new Set(names)];
-}
-
-function endpointRoute(row: CodeSymbolRecord): string {
-  const route = metadataString(row.metadata, "route");
-  return route ?? row.symbolName;
-}
-
-function endpointKey(row: CodeSymbolRecord): string {
-  const method = metadataString(row.metadata, "httpMethod") ?? "GET";
-  return httpContractKey(method, endpointRoute(row));
-}
-
-function httpCallKey(row: CodeSymbolRecord): string {
-  const method = metadataString(row.metadata, "httpMethod") ?? "GET";
-  const path = metadataString(row.metadata, "path") ?? row.symbolName;
-  return httpContractKey(method, path);
 }
 
 function findTypeRow(
