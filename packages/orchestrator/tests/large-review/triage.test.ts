@@ -37,8 +37,8 @@ const fixture = [
   "Binary files a/img/logo.png and b/img/logo.png differ",
   "diff --git a/src/my file.ts b/src/my file.ts",
   "index 777..888 100644",
-  "--- a/src/my file.ts",
-  "+++ b/src/my file.ts",
+  "--- a/src/my file.ts\t",
+  "+++ b/src/my file.ts\t",
   "@@ -1,1 +1,1 @@",
   "-x",
   "+y",
@@ -62,6 +62,40 @@ describe("splitDiffByFile", () => {
     ]);
     expect(r[0].diff).toContain("+new");
     expect(r[0].diff).not.toContain("hello");
+  });
+});
+
+describe("quoted paths", () => {
+  it("decodes quoted non-ASCII paths and excludes quoted noise", () => {
+    const d = [
+      'diff --git "a/caf\\303\\251.ts" "b/caf\\303\\251.ts"',
+      "index 1..2 100644",
+      '--- "a/caf\\303\\251.ts"',
+      '+++ "b/caf\\303\\251.ts"',
+      "@@ -1 +1 @@",
+      "-a",
+      "+b",
+      'diff --git "a/obj/caf\\303\\251.cs" "b/obj/caf\\303\\251.cs"',
+      "index 1..2 100644",
+      '--- "a/obj/caf\\303\\251.cs"',
+      '+++ "b/obj/caf\\303\\251.cs"',
+      "@@ -1 +1 @@",
+      "-a",
+      "+b",
+      'diff --git "a/x\\ty.ts" "b/z\\303\\251.ts"',
+      "similarity index 90%",
+      'rename from "x\\ty.ts"',
+      'rename to "z\\303\\251.ts"',
+      "",
+    ].join("\n");
+    expect(splitDiffByFile(d).map((f) => f.path)).toEqual([
+      "café.ts",
+      "obj/café.cs",
+      "zé.ts",
+    ]);
+    const r = triageDiff(d);
+    expect(r.excluded.map((e) => e.path)).toEqual(["obj/café.cs"]);
+    expect(r.reviewable.map((f) => f.path)).toEqual(["café.ts", "zé.ts"]);
   });
 });
 

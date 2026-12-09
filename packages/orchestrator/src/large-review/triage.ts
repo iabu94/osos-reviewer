@@ -27,8 +27,69 @@ const KIND_RULES: Array<{ test: RegExp; kind: FileKind }> = [
   { test: /(^|\/)appsettings[^/]*\.json$|\.(ya?ml|csproj)$/i, kind: "config" },
 ];
 
+const SIMPLE_ESCAPES: Record<string, number> = {
+  a: 7,
+  b: 8,
+  t: 9,
+  n: 10,
+  v: 11,
+  f: 12,
+  r: 13,
+  '"': 34,
+  "\\": 92,
+};
+
+/** Decode a git C-style quoted path (with surrounding quotes), incl. octal UTF-8 bytes. */
+function unquoteGitPath(quoted: string): string {
+  const inner = quoted.endsWith('"') && quoted.length > 1 ? quoted.slice(1, -1) : quoted.slice(1);
+  const bytes: number[] = [];
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch !== "\\" || i === inner.length - 1) {
+      bytes.push(...Buffer.from(ch, "utf8"));
+      continue;
+    }
+    const next = inner[++i];
+    if (/[0-7]/.test(next)) {
+      let oct = next;
+      while (oct.length < 3 && /[0-7]/.test(inner[i + 1] ?? "")) oct += inner[++i];
+      bytes.push(parseInt(oct, 8) & 0xff);
+    } else if (next in SIMPLE_ESCAPES) {
+      bytes.push(SIMPLE_ESCAPES[next]);
+    } else {
+      bytes.push(...Buffer.from(next, "utf8"));
+    }
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
+
+function quotedEnd(s: string): number {
+  for (let i = 1; i < s.length; i++) {
+    if (s[i] === "\\") i++;
+    else if (s[i] === '"') return i;
+  }
+  return s.length - 1;
+}
+
+function stripPrefix(p: string): string {
+  return /^[ab]\//.test(p) ? p.slice(2) : p;
+}
+
+/** Path from a `+++`/`rename to` value; null for /dev/null. Handles quoting and git's trailing tab. */
+function pathFromMarker(value: string): string | null {
+  const v = value.startsWith('"') ? unquoteGitPath(value) : value.replace(/\t.*$/, "");
+  return v === "/dev/null" ? null : stripPrefix(v);
+}
+
 function pathFromGitHeader(line: string): string {
-  const rest = line.slice("diff --git a/".length);
+  const full = line.slice("diff --git ".length);
+  if (full.startsWith('"')) {
+    const second = full.slice(quotedEnd(full) + 2);
+    return stripPrefix(second.startsWith('"') ? unquoteGitPath(second) : second);
+  }
+  const quotedB = full.indexOf(' "b/');
+  if (quotedB !== -1) return stripPrefix(unquoteGitPath(full.slice(quotedB + 1)));
+  const rest = full.slice("a/".length);
   const sep = " b/";
   let idx = rest.indexOf(sep);
   let fallback = idx;
@@ -60,10 +121,13 @@ export function splitDiffByFile(
       else if (line.startsWith("deleted file mode")) status = "deleted";
       else if (line.startsWith("rename to ")) {
         status = "renamed";
-        path = line.slice("rename to ".length);
+        path = pathFromMarker(line.slice("rename to ".length)) ?? path;
       } else if (line.startsWith("Binary files ") || line === "GIT binary patch") {
         status = "binary";
-      } else if (line.startsWith("+++ b/")) path = line.slice("+++ b/".length);
+      } else if (line.startsWith("+++ ")) {
+        const p = pathFromMarker(line.slice("+++ ".length));
+        if (p !== null) path = p;
+      }
     }
     return { path, diff: chunk.join("\n"), status };
   });
