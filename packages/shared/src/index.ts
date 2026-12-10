@@ -10,6 +10,7 @@ export type {
   CodeRelationshipRecord,
   CodeSymbolRecord,
   CodingStandardRule,
+  CompanionRef,
   DocumentCategory,
   DocumentTechnology,
   EmbeddingConfig,

@@ -51,15 +51,18 @@ describe("runReview", () => {
     }
   });
 
-  async function setupPair(): Promise<{
+  async function setupPair(opts: { withApp?: boolean } = {}): Promise<{
     be: { repoPath: string };
     fe: { repoPath: string };
+    app?: { repoPath: string };
     config: AppConfig;
     worktreeRoot: string;
   }> {
     const be = await createFixtureRepo();
     const fe = await createFixtureRepo();
     cleanups.push(be.cleanup, fe.cleanup);
+    const app = opts.withApp ? await createFixtureRepo() : undefined;
+    if (app) cleanups.push(app.cleanup);
     const worktreeRoot = await mkdtemp(join(tmpdir(), "orch-wt-"));
     cleanups.push(async () =>
       rm(worktreeRoot, { recursive: true, force: true }),
@@ -85,10 +88,21 @@ describe("runReview", () => {
           defaultBaseBranch: "develop",
           githubRepo: "acme/frontend",
         },
+        ...(app
+          ? [
+              {
+                id: "app",
+                role: "frontend",
+                localPath: app.repoPath,
+                defaultBaseBranch: "develop",
+                githubRepo: "acme/app",
+              },
+            ]
+          : []),
       ]),
     });
 
-    return { be, fe, config, worktreeRoot };
+    return { be, fe, app, config, worktreeRoot };
   }
 
   function baseDeps(
@@ -134,8 +148,8 @@ describe("runReview", () => {
     expect(result.status).toBe("completed");
     expect(result.report?.findings).toEqual([]);
     expect(result.metadata?.ticketId).toBe("ABC-123");
-    expect(result.metadata?.companionRepoId).toBe("fe");
-    expect(result.metadata?.companionBranch).toBeTruthy();
+    expect(result.metadata?.companions.map((c) => c.repoId)).toEqual(["fe"]);
+    expect(result.metadata?.companions[0]?.branch).toBeTruthy();
     expect(result.metadata?.diffChars).toBeGreaterThan(0);
 
     await expect(
@@ -302,9 +316,14 @@ describe("runReview", () => {
       deps,
     );
     expect(result.status).toBe("completed");
-    expect(result.metadata?.companionUsedFallback).toBe(true);
-    expect(result.metadata?.companionReason).toBe("no_ticket_branch");
-    expect(result.metadata?.companionBranch).toBe("origin/develop");
+    expect(result.metadata?.companions).toEqual([
+      expect.objectContaining({
+        repoId: "fe",
+        usedFallback: true,
+        reason: "no_ticket_branch",
+        branch: "origin/develop",
+      }),
+    ]);
   });
 
   function mockPoolDeps() {
@@ -563,6 +582,70 @@ describe("runReview", () => {
     const infos = logger.info.mock.calls.map((c) => String(c[0]));
     expect(infos.some((m) => m.startsWith("large-review: tokens in=300"))).toBe(true);
     expect(mocks.cleanupPrIndex).toHaveBeenCalled();
+  });
+
+  it("backend PR checks out every frontend with a ticket branch", async () => {
+    const { config, worktreeRoot } = await setupPair({ withApp: true });
+    const runClaude = fakeRunClaude("success-no-findings.json");
+    const mocks = mockPoolDeps();
+    const result = await runReview(
+      { prUrl: "https://github.com/acme/backend/pull/30", reviewId: "rev-both" },
+      { ...baseDeps(config, "claude", "feature/ABC-123"), requireDb: true, ...mocks, runClaude },
+    );
+    expect(result.status).toBe("completed");
+    const companions = result.metadata!.companions;
+    expect(companions.map((c) => c.repoId)).toEqual(["fe", "app"]);
+    const indexed = mocks.indexPrDelta.mock.calls.map(
+      (c) => (c as unknown as [{ repoId: string }])[0].repoId,
+    );
+    expect(indexed.sort()).toEqual(["app", "be", "fe"]);
+    const opts = runClaude.mock.calls[0]![0] as unknown as { addDirs: string[] };
+    expect(opts.addDirs).toHaveLength(2);
+    expect(opts.addDirs).toEqual(companions.map((c) => c.worktreePath));
+    await expect(access(join(worktreeRoot, "rev-both"))).rejects.toThrow();
+  });
+
+  it("frontend PR checks out only the backend", async () => {
+    const { config } = await setupPair({ withApp: true });
+    const runClaude = fakeRunClaude("success-no-findings.json");
+    const result = await runReview(
+      { prUrl: "https://github.com/acme/app/pull/1", reviewId: "rev-app-pr" },
+      { ...baseDeps(config, "claude", "feature/ABC-123"), runClaude },
+    );
+    expect(result.status).toBe("completed");
+    expect(result.metadata?.primaryRepoId).toBe("app");
+    expect(result.metadata?.companions.map((c) => c.repoId)).toEqual(["be"]);
+  });
+
+  it("finds a ticket branch pushed since the last fetch", async () => {
+    const { app, config } = await setupPair({ withApp: true });
+    const { execa } = await import("execa");
+    await execa("git", ["update-ref", "-d", "refs/remotes/origin/feature/ABC-123"], {
+      cwd: app!.repoPath,
+    });
+    const runClaude = fakeRunClaude("success-no-findings.json");
+    const result = await runReview(
+      { prUrl: "https://github.com/acme/backend/pull/31", reviewId: "rev-late-push" },
+      { ...baseDeps(config, "claude", "feature/ABC-123"), runClaude },
+    );
+    expect(result.metadata?.companions.map((c) => c.repoId)).toEqual(["fe", "app"]);
+  });
+
+  it("fails when a companion repo cannot be fetched", async () => {
+    const { app, config, worktreeRoot } = await setupPair({ withApp: true });
+    const { execa } = await import("execa");
+    await execa("git", ["remote", "set-url", "origin", join(app!.repoPath, "missing.git")], {
+      cwd: app!.repoPath,
+    });
+    const runClaude = fakeRunClaude("success-no-findings.json");
+    const result = await runReview(
+      { prUrl: "https://github.com/acme/backend/pull/32", reviewId: "rev-fetch-fail" },
+      { ...baseDeps(config, "claude", "feature/ABC-123"), runClaude },
+    );
+    expect(result.status).toBe("failed");
+    expect(result.error?.code).toBe("review_error");
+    expect(runClaude).not.toHaveBeenCalled();
+    await expect(access(join(worktreeRoot, "rev-fetch-fail"))).rejects.toThrow();
   });
 
   it("empty findings completes with NO_FINDINGS_SUMMARY", async () => {

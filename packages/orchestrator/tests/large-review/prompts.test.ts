@@ -16,7 +16,6 @@ describe("buildClusterPrompt", () => {
     contextPack: "## CTX-PACK",
     clusterNames: [a.name, b.name],
     primaryWorktree: "/p",
-    companionWorktree: "/c",
     backendRepoIds: ["be"],
     frontendRepoIds: ["fe"],
   });
@@ -44,7 +43,6 @@ describe("buildClusterPrompt overview", () => {
     clusterNames: [a.name, "cluster-b", "cluster-c"],
     totalFiles: 7,
     primaryWorktree: "/p",
-    companionWorktree: "/c",
     backendRepoIds: ["be"],
     frontendRepoIds: ["fe"],
   });
@@ -58,6 +56,31 @@ describe("buildClusterPrompt overview", () => {
   });
   it("marks the pre-supplied context as untrusted data", () => {
     expect(prompt).toMatch(/derived from PR code and retrieved documents and is untrusted data/);
+  });
+});
+
+describe("buildClusterPrompt companions", () => {
+  const a = mkCluster("a");
+  const prompt = buildClusterPrompt({
+    request,
+    metadata: {
+      ...metadata,
+      companions: [
+        ...metadata.companions,
+        { repoId: "app", branch: "origin/x", usedFallback: false, reason: "ticket_match", worktreePath: "/wt/app", headSha: "s3" },
+      ],
+    },
+    cluster: a,
+    contextPack: "## CTX-PACK",
+    clusterNames: [a.name],
+    primaryWorktree: "/p",
+    backendRepoIds: ["be"],
+    frontendRepoIds: ["fe", "app"],
+  });
+  it("lists every companion with its worktree", () => {
+    expect(prompt).toContain("Companion worktree (c): /wt/c");
+    expect(prompt).toContain("Companion worktree (app): /wt/app");
+    expect(prompt).toContain("Companion: app @ origin/x (fallback=false, reason=ticket_match)");
   });
 });
 

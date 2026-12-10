@@ -4,6 +4,8 @@ import {
   TicketUnresolvedError,
   UnknownRepositoryError,
   type AppConfig,
+  type CompanionRef,
+  type RepoConfig,
   type ReviewMetadata,
   type ReviewRequest,
   type ReviewResult,
@@ -11,9 +13,10 @@ import {
 import {
   createWorktree,
   extractTicketId,
+  fetchOrigin,
   focusedDiff,
   removeWorktree,
-  resolveCompanionBranch,
+  selectCompanions,
 } from "@osos-reviewer/git-manager";
 import { createPool, healthCheck, migrate } from "@osos-reviewer/db";
 import { cleanupPrIndex, indexPrDelta } from "@osos-reviewer/code-intel";
@@ -85,15 +88,16 @@ function findPrimaryRepo(config: AppConfig, owner: string, repo: string) {
   return found;
 }
 
-function findCompanionRepo(config: AppConfig, primaryId: string) {
+/** Every repo of the opposite role, in config order (the first is the fallback). */
+function findCompanionRepos(config: AppConfig, primaryId: string): RepoConfig[] {
   const primary = config.repos.find((r) => r.id === primaryId)!;
-  const companion = config.repos.find(
+  const candidates = config.repos.filter(
     (r) => r.id !== primaryId && r.role !== primary.role,
   );
-  if (!companion) {
+  if (candidates.length === 0) {
     throw new UnknownRepositoryError("No companion repository configured");
   }
-  return companion;
+  return candidates;
 }
 
 async function defaultDbHealth(databaseUrl: string) {
@@ -239,7 +243,7 @@ export async function runReview(
     log("review stage: resolve PR branches");
     const parsed = parsePrUrl(request.prUrl);
     const primary = findPrimaryRepo(deps.config, parsed.owner, parsed.repo);
-    const companion = findCompanionRepo(deps.config, primary.id);
+    const companionRepos = findCompanionRepos(deps.config, primary.id);
     const branches = await deps.getPrBranches(request.prUrl);
 
     const ticketId = extractTicketId(
@@ -258,30 +262,20 @@ export async function runReview(
     }
 
     log("review stage: resolve companion branch");
-    const companionBranches = await deps.listRemoteBranches(
-      companion.localPath,
-    );
-    let companionResolution: {
-      branch: string;
-      usedFallback: boolean;
-      reason: string;
-    };
-    try {
-      companionResolution = resolveCompanionBranch({
-        branches: companionBranches,
-        ticketId,
-        fallbackBranch: deps.config.companionFallbackBranch,
+    const candidates: Array<{ repo: RepoConfig; branches: string[] }> = [];
+    for (const repo of companionRepos) {
+      // Fetch first so a ticket branch pushed since the last review is seen.
+      await fetchOrigin(repo.localPath);
+      candidates.push({
+        repo,
+        branches: await deps.listRemoteBranches(repo.localPath),
       });
-    } catch (err) {
-      if (err instanceof TicketUnresolvedError) {
-        return {
-          reviewId: request.reviewId,
-          status: "failed",
-          error: { code: err.code, message: err.message },
-        };
-      }
-      throw err;
     }
+    const selected = selectCompanions({
+      candidates,
+      ticketId,
+      fallbackBranch: deps.config.companionFallbackBranch,
+    });
 
     log("review stage: create primary worktree");
     const primaryWt = await createWorktree({
@@ -297,19 +291,21 @@ export async function runReview(
     });
     worktrees.push(primaryWt.worktreePath);
 
-    log("review stage: create companion worktree");
-    const companionWt = await createWorktree({
-      repoPath: companion.localPath,
-      worktreeRoot: deps.config.worktreeRoot,
-      reviewId: request.reviewId,
-      repoId: companion.id,
-      branch: companionResolution.branch,
-    });
-    created.push({
-      repoPath: companion.localPath,
-      worktreePath: companionWt.worktreePath,
-    });
-    worktrees.push(companionWt.worktreePath);
+    const companions: Array<CompanionRef & { repo: RepoConfig }> = [];
+    for (const { repo, branch, usedFallback, reason } of selected) {
+      log("review stage: create companion worktree");
+      const wt = await createWorktree({
+        repoPath: repo.localPath,
+        worktreeRoot: deps.config.worktreeRoot,
+        reviewId: request.reviewId,
+        repoId: repo.id,
+        branch,
+        fetch: false,
+      });
+      created.push({ repoPath: repo.localPath, worktreePath: wt.worktreePath });
+      worktrees.push(wt.worktreePath);
+      companions.push({ repo, repoId: repo.id, branch, usedFallback, reason, ...wt });
+    }
 
     log("review stage: compute focused diff");
     const diff = await focusedDiff({
@@ -324,14 +320,10 @@ export async function runReview(
       primaryBranch: branches.primaryBranch,
       targetBranch: branches.targetBranch,
       ticketId,
-      companionRepoId: companion.id,
-      companionBranch: companionResolution.branch,
-      companionUsedFallback: companionResolution.usedFallback,
-      companionReason: companionResolution.reason,
+      companions: companions.map(({ repo: _repo, ...ref }) => ref),
       worktrees: [...worktrees],
       diffChars: diff.length,
       primaryHeadSha: primaryWt.headSha,
-      companionHeadSha: companionWt.headSha,
     };
 
     if (triage.reviewable.length === 0) {
@@ -358,13 +350,13 @@ export async function runReview(
           branchTag: branches.primaryBranch,
           targetBranch: branches.targetBranch,
         },
-        {
-          repo: companion,
-          worktreePath: companionWt.worktreePath,
-          headSha: companionWt.headSha,
-          branchTag: companionResolution.branch,
-          targetBranch: companion.defaultBaseBranch,
-        },
+        ...companions.map((c) => ({
+          repo: c.repo,
+          worktreePath: c.worktreePath,
+          headSha: c.headSha,
+          branchTag: c.branch,
+          targetBranch: c.repo.defaultBaseBranch,
+        })),
       ];
       try {
         for (const t of targets) {
@@ -401,7 +393,7 @@ export async function runReview(
       mcpServerArgs: deps.mcpServerArgs,
       timeoutMs: deps.config.reviewTimeoutMs,
       cwd: primaryWt.worktreePath,
-      addDirs: [companionWt.worktreePath],
+      addDirs: companions.map((c) => c.worktreePath),
     };
 
     // Clustered review needs the PR index (pool); without it, use the single call.
@@ -415,7 +407,6 @@ export async function runReview(
         pool,
         embedder,
         primaryWorktree: primaryWt.worktreePath,
-        companionWorktree: companionWt.worktreePath,
         claude: claudeOpts,
         runClaude,
         log,
@@ -452,7 +443,6 @@ export async function runReview(
       // Noise (lockfiles, generated code, ...) is filtered out of the single-pass diff too.
       diff: triage.reviewable.map((f) => f.diff).join("\n"),
       primaryWorktree: primaryWt.worktreePath,
-      companionWorktree: companionWt.worktreePath,
       backendRepoIds: repoIdsByRole(deps.config, "backend"),
       frontendRepoIds: repoIdsByRole(deps.config, "frontend"),
     });

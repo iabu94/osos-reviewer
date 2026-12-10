@@ -92,7 +92,6 @@ function baseInput(runClaude: (o: { prompt: string }) => Promise<ClaudeResult>, 
       pool,
       embedder: {} as EmbeddingProvider,
       primaryWorktree: "/wt/p",
-      companionWorktree: "/wt/c",
       claude: { claudeCliPath: "claude", mcpServerCommand: "echo", mcpServerArgs: [], timeoutMs: 1000 },
       runClaude: runClaude as never,
       contextDeps,
@@ -120,6 +119,21 @@ describe("reviewLarge", () => {
     expect(r.report.summary.startsWith("merged summary")).toBe(true);
     expect(logs).toContain("large-review: merge");
     expect(logs.some((l) => /^large-review: cluster \d\/3 done/.test(l))).toBe(true);
+  });
+
+  it("loads the PR graph for the primary and every companion", async () => {
+    const query = vi.fn(async () => ({ rows: [] }));
+    const runClaude = vi.fn(async () => ok(successFinding));
+    const { input } = baseInput(runClaude);
+    await reviewLarge({
+      ...input,
+      pool: { query } as unknown as Pool,
+      metadata: {
+        ...metadata,
+        companions: [...metadata.companions, { ...metadata.companions[0]!, repoId: "app" }],
+      },
+    });
+    expect(query.mock.calls[0]).toEqual([expect.any(String), ["r1", ["p", "c", "app"]]]);
   });
 
   it("completes with coverage when one cluster returns invalid output twice", async () => {

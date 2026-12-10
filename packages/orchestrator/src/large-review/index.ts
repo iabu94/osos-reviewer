@@ -72,7 +72,6 @@ export async function reviewLarge(input: {
   pool: Pool;
   embedder: EmbeddingProvider;
   primaryWorktree: string;
-  companionWorktree: string;
   claude: ClaudeOpts;
   runClaude?: typeof runClaudeReview;
   contextDeps?: Partial<ContextPackDeps>;
@@ -108,7 +107,7 @@ export async function reviewLarge(input: {
     graph = await loadPrFileGraph({
       pool: input.pool,
       reviewId: request.reviewId,
-      repoIds: [metadata.primaryRepoId, metadata.companionRepoId],
+      repoIds: [metadata.primaryRepoId, ...metadata.companions.map((c) => c.repoId)],
     });
   } catch (err) {
     log(`large-review: PR graph unavailable, clustering by directory: ${err instanceof Error ? err.message : String(err)}`);
@@ -179,7 +178,6 @@ export async function reviewLarge(input: {
       clusterNames,
       totalFiles: triage.reviewable.length,
       primaryWorktree: input.primaryWorktree,
-      companionWorktree: input.companionWorktree,
       backendRepoIds,
       frontendRepoIds,
     });

@@ -35,8 +35,7 @@ export const metadata = {
   primaryHeadSha: "sha",
   targetBranch: "main",
   ticketId: "T-1",
-  companionRepoId: "c",
-  companionBranch: "cb",
-  companionUsedFallback: false,
-  companionReason: "r",
+  companions: [
+    { repoId: "c", branch: "cb", usedFallback: false, reason: "r", worktreePath: "/wt/c", headSha: "s2" },
+  ],
 } as unknown as ReviewMetadata;

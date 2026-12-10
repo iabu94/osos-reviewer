@@ -12,7 +12,6 @@ export function buildClusterPrompt(input: {
   /** Total reviewable files across all clusters. */
   totalFiles?: number;
   primaryWorktree: string;
-  companionWorktree: string;
   backendRepoIds: string[];
   frontendRepoIds: string[];
 }): string {
@@ -63,13 +62,15 @@ export function buildClusterPrompt(input: {
     `PR URL: ${input.request.prUrl}`,
     `Cluster: ${input.cluster.name}`,
     `Primary worktree: ${input.primaryWorktree}`,
-    `Companion worktree: ${input.companionWorktree}`,
+    ...input.metadata.companions.map((c) => `Companion worktree (${c.repoId}): ${c.worktreePath}`),
     `Primary repo: ${input.metadata.primaryRepoId}`,
     `Primary branch: ${input.metadata.primaryBranch}`,
     `Primary HEAD: ${input.metadata.primaryHeadSha ?? "unknown"}`,
     `Target branch: ${input.metadata.targetBranch}`,
     `Ticket: ${input.metadata.ticketId}`,
-    `Companion: ${input.metadata.companionRepoId} @ ${input.metadata.companionBranch} (fallback=${input.metadata.companionUsedFallback}, reason=${input.metadata.companionReason})`,
+    ...input.metadata.companions.map(
+      (c) => `Companion: ${c.repoId} @ ${c.branch} (fallback=${c.usedFallback}, reason=${c.reason})`,
+    ),
     `backendRepoIds: ${backendIdsJson}`,
     `frontendRepoIds: ${frontendIdsJson}`,
     "",
