@@ -133,6 +133,27 @@ npm run smoke:phase6   # Teams webhook + Adaptive Card path
 npm run bench:phase6   # worker timing with fake runReview → bench-phase6-out.json
 ```
 
+## Companion repos
+
+Each review checks out the PR's repo plus one or more companion repos of the opposite `role`. The ticket id from the PR's head branch picks them:
+
+| PR repo | Ticket branch found in | Companions checked out |
+|---|---|---|
+| backend | one frontend | that frontend, on the ticket branch |
+| backend | several frontends | all of them, each on its ticket branch |
+| backend | no frontend | the first configured frontend, on `COMPANION_FALLBACK_BRANCH` |
+| frontend | any | the backend (ticket branch, else fallback) |
+
+The order of `REPOS_JSON` decides the fallback companion. Candidate repos are fetched before matching, so a failed fetch fails the review.
+
+To onboard another repo:
+
+1. Add it to `REPOS_JSON` with a unique `id`, its `role`, `localPath`, `defaultBaseBranch` and `githubRepo`.
+2. Check out and update its base branch in that clone (indexing reads the working tree).
+3. Run `npm run index-baseline -w @osos-reviewer/code-intel -- --repo-id <id>`.
+
+Then check that `GITHUB_TOKEN` can access the repo and restart the API.
+
 ## Local CLI review
 
 Configure `REPOS_JSON` with local clones and `githubRepo` values matching the PR host/owner/repo. For CLI-only runs without GitHub API, pass branches explicitly:
