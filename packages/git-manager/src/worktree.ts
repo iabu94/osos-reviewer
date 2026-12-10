@@ -6,6 +6,14 @@ function toRemoteRef(branch: string): string {
   return branch.startsWith("origin/") ? branch : `origin/${branch}`;
 }
 
+export async function fetchOrigin(repoPath: string): Promise<void> {
+  await execa("git", ["fetch", "--prune", "origin"], {
+    cwd: repoPath,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+    timeout: 60_000,
+  });
+}
+
 export async function createWorktree(opts: {
   repoPath: string;
   worktreeRoot: string;
@@ -39,11 +47,7 @@ export async function createWorktree(opts: {
   }
 
   if (opts.fetch !== false) {
-    await execa("git", ["fetch", "--prune", "origin"], {
-      cwd: opts.repoPath,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
-      timeout: 60_000,
-    });
+    await fetchOrigin(opts.repoPath);
   }
 
   const ref = toRemoteRef(opts.branch);
