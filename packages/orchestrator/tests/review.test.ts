@@ -1,4 +1,5 @@
 import { describe, it, expect, afterEach, vi } from "vitest";
+import { readFileSync } from "node:fs";
 import { access, chmod, mkdir, mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -50,15 +51,18 @@ describe("runReview", () => {
     }
   });
 
-  async function setupPair(): Promise<{
+  async function setupPair(opts: { withApp?: boolean } = {}): Promise<{
     be: { repoPath: string };
     fe: { repoPath: string };
+    app?: { repoPath: string };
     config: AppConfig;
     worktreeRoot: string;
   }> {
     const be = await createFixtureRepo();
     const fe = await createFixtureRepo();
     cleanups.push(be.cleanup, fe.cleanup);
+    const app = opts.withApp ? await createFixtureRepo() : undefined;
+    if (app) cleanups.push(app.cleanup);
     const worktreeRoot = await mkdtemp(join(tmpdir(), "orch-wt-"));
     cleanups.push(async () =>
       rm(worktreeRoot, { recursive: true, force: true }),
@@ -84,10 +88,21 @@ describe("runReview", () => {
           defaultBaseBranch: "develop",
           githubRepo: "acme/frontend",
         },
+        ...(app
+          ? [
+              {
+                id: "app",
+                role: "frontend",
+                localPath: app.repoPath,
+                defaultBaseBranch: "develop",
+                githubRepo: "acme/app",
+              },
+            ]
+          : []),
       ]),
     });
 
-    return { be, fe, config, worktreeRoot };
+    return { be, fe, app, config, worktreeRoot };
   }
 
   function baseDeps(
@@ -133,8 +148,8 @@ describe("runReview", () => {
     expect(result.status).toBe("completed");
     expect(result.report?.findings).toEqual([]);
     expect(result.metadata?.ticketId).toBe("ABC-123");
-    expect(result.metadata?.companionRepoId).toBe("fe");
-    expect(result.metadata?.companionBranch).toBeTruthy();
+    expect(result.metadata?.companions.map((c) => c.repoId)).toEqual(["fe"]);
+    expect(result.metadata?.companions[0]?.branch).toBeTruthy();
     expect(result.metadata?.diffChars).toBeGreaterThan(0);
 
     await expect(
@@ -301,9 +316,14 @@ describe("runReview", () => {
       deps,
     );
     expect(result.status).toBe("completed");
-    expect(result.metadata?.companionUsedFallback).toBe(true);
-    expect(result.metadata?.companionReason).toBe("no_ticket_branch");
-    expect(result.metadata?.companionBranch).toBe("origin/develop");
+    expect(result.metadata?.companions).toEqual([
+      expect.objectContaining({
+        repoId: "fe",
+        usedFallback: true,
+        reason: "no_ticket_branch",
+        branch: "origin/develop",
+      }),
+    ]);
   });
 
   function mockPoolDeps() {
@@ -432,6 +452,200 @@ describe("runReview", () => {
     );
     expect(result.status).toBe("failed");
     expect(result.error?.code).toBe("invalid_review_output");
+  });
+
+  /** Adds a commit with `files` to feature/ABC-123 and pushes it. */
+  async function addToFeature(repoPath: string, files: Record<string, string>) {
+    const { execa } = await import("execa");
+    const git = (args: string[]) => execa("git", args, { cwd: repoPath });
+    await git(["checkout", "feature/ABC-123"]);
+    for (const [name, content] of Object.entries(files)) {
+      await mkdir(join(repoPath, name, ".."), { recursive: true });
+      await writeFile(join(repoPath, name), content);
+    }
+    await git(["add", "-A"]);
+    await git(["commit", "-m", "more"]);
+    await git(["push", "origin", "feature/ABC-123"]);
+    await git(["checkout", "develop"]);
+  }
+
+  function fakeRunClaude(fixture: string) {
+    const stdout = readFileSync(fixturePath(fixture), "utf8");
+    return vi.fn(async (_opts: { prompt: string }) => ({
+      exitCode: 0,
+      stdout,
+      stderr: "",
+      timedOut: false,
+    }));
+  }
+
+  it("small PR makes one Claude call with the noise-filtered diff", async () => {
+    const { be, config } = await setupPair();
+    await addToFeature(be.repoPath, { "package-lock.json": '{"lockfileVersion":3}\n' });
+    const runClaude = fakeRunClaude("success-no-findings.json");
+    const result = await runReview(
+      { prUrl: "https://github.com/acme/backend/pull/20", reviewId: "rev-small" },
+      { ...baseDeps(config, "claude", "feature/ABC-123"), runClaude },
+    );
+    expect(result.status).toBe("completed");
+    expect(runClaude).toHaveBeenCalledTimes(1);
+    const prompt = runClaude.mock.calls[0]![0].prompt;
+    expect(prompt).toContain("+world");
+    expect(prompt).not.toContain("lockfileVersion");
+    expect(result.metadata?.largeReview).toBeUndefined();
+    expect(result.report?.summary).toContain("Coverage:");
+    expect(result.report?.summary).toContain("package-lock.json");
+  });
+
+  it("all-noise PR completes without calling Claude", async () => {
+    const { config } = await setupPair();
+    const runClaude = fakeRunClaude("success-no-findings.json");
+    const be = config.repos.find((r) => r.id === "be")!;
+    // Rewrite the feature branch so its only change is a lockfile.
+    const { execa } = await import("execa");
+    const git = (args: string[]) => execa("git", args, { cwd: be.localPath });
+    await git(["checkout", "feature/ABC-123"]);
+    await git(["reset", "--hard", "develop"]);
+    await writeFile(join(be.localPath, "yarn.lock"), "# lock\n");
+    await git(["add", "yarn.lock"]);
+    await git(["commit", "-m", "lockfile only"]);
+    await git(["push", "-f", "origin", "feature/ABC-123"]);
+    await git(["checkout", "develop"]);
+    const result = await runReview(
+      { prUrl: "https://github.com/acme/backend/pull/23", reviewId: "rev-noise" },
+      { ...baseDeps(config, "claude", "feature/ABC-123"), runClaude },
+    );
+    expect(runClaude).not.toHaveBeenCalled();
+    expect(result.status).toBe("completed");
+    expect(result.report?.findings).toEqual([]);
+    expect(result.report?.summary.startsWith(NO_FINDINGS_SUMMARY)).toBe(true);
+    expect(result.report?.summary).toContain("yarn.lock");
+  });
+
+  it("over-threshold PR without a DB pool falls back to the single call", async () => {
+    const { be, config } = await setupPair();
+    await addToFeature(be.repoPath, { "src/a/one.ts": "export const a = 1;\n", "src/b/two.ts": "export const b = 2;\n" });
+    const runClaude = fakeRunClaude("success-no-findings.json");
+    const deps = { ...baseDeps(config, "claude", "feature/ABC-123"), runClaude };
+    deps.config = { ...config, largeReview: { ...config.largeReview, singlePassMaxFiles: 1 } };
+    const result = await runReview(
+      { prUrl: "https://github.com/acme/backend/pull/21", reviewId: "rev-large-nodb" },
+      deps,
+    );
+    expect(result.status).toBe("completed");
+    expect(runClaude).toHaveBeenCalledTimes(1);
+    expect(runClaude.mock.calls[0]![0].prompt).not.toContain("BEGIN PRE-SUPPLIED CONTEXT");
+    expect(result.metadata?.largeReview).toBeUndefined();
+  });
+
+  it("over-threshold PR with a DB pool takes the clustered path", async () => {
+    const { be, config } = await setupPair();
+    await addToFeature(be.repoPath, {
+      "src/a/one.ts": "export const a = 1;\n",
+      "src/a/two.ts": "export const b = 2;\n",
+      "package-lock.json": "{}\n",
+    });
+    const runClaude = fakeRunClaude("success-finding.json");
+    const mocks = mockPoolDeps();
+    const pool = Object.assign(mocks.pool, { query: vi.fn(async () => ({ rows: [] })) });
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const deps: ReviewDeps = {
+      ...baseDeps(config, "claude", "feature/ABC-123"),
+      requireDb: true,
+      ...mocks,
+      dbPoolFactory: () => pool as never,
+      runClaude,
+      logger,
+    };
+    deps.config = { ...config, largeReview: { ...config.largeReview, singlePassMaxFiles: 1 } };
+    const result = await runReview(
+      { prUrl: "https://github.com/acme/backend/pull/22", reviewId: "rev-large-db" },
+      deps,
+    );
+    expect(result.status).toBe("completed");
+    // Two clusters (src/a and misc for hello.txt) plus one merge call.
+    const prompts = runClaude.mock.calls.map((c) => c[0].prompt);
+    expect(prompts).toHaveLength(3);
+    const clusterPrompts = prompts.filter((p) => p.includes("BEGIN PRE-SUPPLIED CONTEXT"));
+    expect(clusterPrompts).toHaveLength(2);
+    expect(clusterPrompts.join("\n")).not.toContain("package-lock.json");
+    expect(result.claudeStdout).toBeUndefined();
+    expect(result.report?.findings).toHaveLength(1);
+    expect(result.report?.findings[0]?.category).toBe("integration");
+    expect(result.metadata?.largeReview).toEqual({
+      clusters: 2,
+      reviewedClusters: 2,
+      excludedFiles: 1,
+      unreviewedFiles: 0,
+    });
+    expect(result.diagnostics?.inputTokens).toBe(300);
+    const infos = logger.info.mock.calls.map((c) => String(c[0]));
+    expect(infos.some((m) => m.startsWith("large-review: tokens in=300"))).toBe(true);
+    expect(mocks.cleanupPrIndex).toHaveBeenCalled();
+  });
+
+  it("backend PR checks out every frontend with a ticket branch", async () => {
+    const { config, worktreeRoot } = await setupPair({ withApp: true });
+    const runClaude = fakeRunClaude("success-no-findings.json");
+    const mocks = mockPoolDeps();
+    const result = await runReview(
+      { prUrl: "https://github.com/acme/backend/pull/30", reviewId: "rev-both" },
+      { ...baseDeps(config, "claude", "feature/ABC-123"), requireDb: true, ...mocks, runClaude },
+    );
+    expect(result.status).toBe("completed");
+    const companions = result.metadata!.companions;
+    expect(companions.map((c) => c.repoId)).toEqual(["fe", "app"]);
+    const indexed = mocks.indexPrDelta.mock.calls.map(
+      (c) => (c as unknown as [{ repoId: string }])[0].repoId,
+    );
+    expect(indexed.sort()).toEqual(["app", "be", "fe"]);
+    const opts = runClaude.mock.calls[0]![0] as unknown as { addDirs: string[] };
+    expect(opts.addDirs).toHaveLength(2);
+    expect(opts.addDirs).toEqual(companions.map((c) => c.worktreePath));
+    await expect(access(join(worktreeRoot, "rev-both"))).rejects.toThrow();
+  });
+
+  it("frontend PR checks out only the backend", async () => {
+    const { config } = await setupPair({ withApp: true });
+    const runClaude = fakeRunClaude("success-no-findings.json");
+    const result = await runReview(
+      { prUrl: "https://github.com/acme/app/pull/1", reviewId: "rev-app-pr" },
+      { ...baseDeps(config, "claude", "feature/ABC-123"), runClaude },
+    );
+    expect(result.status).toBe("completed");
+    expect(result.metadata?.primaryRepoId).toBe("app");
+    expect(result.metadata?.companions.map((c) => c.repoId)).toEqual(["be"]);
+  });
+
+  it("finds a ticket branch pushed since the last fetch", async () => {
+    const { app, config } = await setupPair({ withApp: true });
+    const { execa } = await import("execa");
+    await execa("git", ["update-ref", "-d", "refs/remotes/origin/feature/ABC-123"], {
+      cwd: app!.repoPath,
+    });
+    const runClaude = fakeRunClaude("success-no-findings.json");
+    const result = await runReview(
+      { prUrl: "https://github.com/acme/backend/pull/31", reviewId: "rev-late-push" },
+      { ...baseDeps(config, "claude", "feature/ABC-123"), runClaude },
+    );
+    expect(result.metadata?.companions.map((c) => c.repoId)).toEqual(["fe", "app"]);
+  });
+
+  it("fails when a companion repo cannot be fetched", async () => {
+    const { app, config, worktreeRoot } = await setupPair({ withApp: true });
+    const { execa } = await import("execa");
+    await execa("git", ["remote", "set-url", "origin", join(app!.repoPath, "missing.git")], {
+      cwd: app!.repoPath,
+    });
+    const runClaude = fakeRunClaude("success-no-findings.json");
+    const result = await runReview(
+      { prUrl: "https://github.com/acme/backend/pull/32", reviewId: "rev-fetch-fail" },
+      { ...baseDeps(config, "claude", "feature/ABC-123"), runClaude },
+    );
+    expect(result.status).toBe("failed");
+    expect(result.error?.code).toBe("review_error");
+    expect(runClaude).not.toHaveBeenCalled();
+    await expect(access(join(worktreeRoot, "rev-fetch-fail"))).rejects.toThrow();
   });
 
   it("empty findings completes with NO_FINDINGS_SUMMARY", async () => {

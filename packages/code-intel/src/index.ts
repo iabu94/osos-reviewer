@@ -21,3 +21,5 @@ export { mergePreferPr } from "./merge-scope.js";
 export { traceFeBeIntegration } from "./trace-integration.js";
 export { traceSymbolImpact } from "./trace-impact.js";
 export { findSimilarSymbols } from "./find-similar.js";
+export { loadPrFileGraph } from "./pr-graph.js";
+export type { PrFileGraph, PrGraphSymbol } from "./pr-graph.js";

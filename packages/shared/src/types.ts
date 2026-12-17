@@ -51,6 +51,14 @@ export interface TeamsConversationRef {
   replyToId?: string;
 }
 
+export interface LargeReviewConfig {
+  singlePassMaxChars: number;
+  singlePassMaxFiles: number;
+  clusterMaxChars: number;
+  clusterConcurrency: number;
+  totalTimeoutMs: number;
+}
+
 export interface AppConfig {
   databaseUrl: string;
   worktreeRoot: string;
@@ -74,6 +82,7 @@ export interface AppConfig {
   githubReviewDelivery: boolean;
   maxConcurrentReviews: number;
   reviewRetryMax: number;
+  largeReview: LargeReviewConfig;
 }
 
 export interface ReviewRequest {
@@ -82,19 +91,30 @@ export interface ReviewRequest {
   teamsConversationRef?: TeamsConversationRef;
 }
 
+export interface CompanionRef {
+  repoId: string;
+  branch: string;
+  usedFallback: boolean;
+  reason: string;
+  worktreePath: string;
+  headSha: string;
+}
+
 export interface ReviewMetadata {
   primaryRepoId: string;
   primaryBranch: string;
   targetBranch: string;
   ticketId: string;
-  companionRepoId: string;
-  companionBranch: string;
-  companionUsedFallback: boolean;
-  companionReason: string;
+  companions: CompanionRef[];
   worktrees: string[];
   diffChars: number;
   primaryHeadSha?: string;
-  companionHeadSha?: string;
+  largeReview?: {
+    clusters: number;
+    reviewedClusters: number;
+    excludedFiles: number;
+    unreviewedFiles: number;
+  };
 }
 
 export type FindingCategory =

@@ -14,6 +14,22 @@ const DEFAULT_TEAMS_WEBHOOK_PORT = 3080;
 const DEFAULT_MAX_CONCURRENT_REVIEWS = 2;
 const DEFAULT_REVIEW_RETRY_MAX = 2;
 
+function positiveInt(
+  env: NodeJS.ProcessEnv,
+  key: string,
+  fallback: number,
+): number {
+  const raw = env[key];
+  if (raw === undefined || raw === "") {
+    return fallback;
+  }
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value <= 0) {
+    throw new ConfigError(`${key} must be a positive integer`);
+  }
+  return value;
+}
+
 function requireTeamsEnv(
   env: NodeJS.ProcessEnv,
   key: string,
@@ -141,5 +157,12 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
       Boolean(env.GITHUB_TOKEN) && env.GITHUB_REVIEW_DELIVERY !== "false",
     maxConcurrentReviews,
     reviewRetryMax,
+    largeReview: {
+      singlePassMaxChars: positiveInt(env, "SINGLE_PASS_MAX_CHARS", 30_000),
+      singlePassMaxFiles: positiveInt(env, "SINGLE_PASS_MAX_FILES", 25),
+      clusterMaxChars: positiveInt(env, "CLUSTER_MAX_CHARS", 40_000),
+      clusterConcurrency: positiveInt(env, "CLUSTER_CONCURRENCY", 2),
+      totalTimeoutMs: positiveInt(env, "REVIEW_TOTAL_TIMEOUT_MS", 900_000),
+    },
   };
 }

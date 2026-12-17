@@ -1,3 +1,7 @@
-export { extractTicketId, resolveCompanionBranch } from "./companion.js";
-export { createWorktree, removeWorktree } from "./worktree.js";
+export {
+  extractTicketId,
+  resolveCompanionBranch,
+  selectCompanions,
+} from "./companion.js";
+export { createWorktree, fetchOrigin, removeWorktree } from "./worktree.js";
 export { focusedDiff, listChangedFiles } from "./diff.js";

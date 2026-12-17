@@ -63,6 +63,13 @@ function baseConfig(): AppConfig {
     githubReviewDelivery: false,
     maxConcurrentReviews: 2,
     reviewRetryMax: 0,
+    largeReview: {
+      singlePassMaxChars: 30000,
+      singlePassMaxFiles: 25,
+      clusterMaxChars: 40000,
+      clusterConcurrency: 2,
+      totalTimeoutMs: 900000,
+    },
   };
 }
 
@@ -545,6 +552,44 @@ describeDb("createReviewWorker", () => {
     await worker.drain();
     expect(reviewAttempts).toBe(2);
     expect(githubCalls).toBe(1);
+  });
+
+  it.each([
+    { name: "does not retry a failed clustered review", largeReview: true, attempts: 1 },
+    { name: "still retries a failed non-clustered review", largeReview: false, attempts: 2 },
+  ])("$name (claude_timeout)", async ({ largeReview, attempts }) => {
+    let reviewAttempts = 0;
+    const worker = createReviewWorker({
+      pool,
+      config: { ...baseConfig(), reviewRetryMax: 1 },
+      messenger: createFakeTeamsMessenger(),
+      runReview: async (req) => {
+        reviewAttempts++;
+        return {
+          reviewId: req.reviewId,
+          status: "failed",
+          error: { code: "claude_timeout", message: "timeout" },
+          ...(largeReview
+            ? {
+                metadata: {
+                  largeReview: { clusters: 3, reviewedClusters: 0, excludedFiles: 0, unreviewedFiles: 3 },
+                } as never,
+              }
+            : {}),
+        };
+      },
+      buildReviewDeps: async () => fakeDeps,
+      maxConcurrent: 1,
+      retryMax: 1,
+    });
+    await worker.enqueue({
+      prUrl,
+      idempotencyKey: `lr-retry-${largeReview}`,
+      teamsConversationRef,
+      reviewId: randomUUID().replace(/-/g, ""),
+    });
+    await worker.drain();
+    expect(reviewAttempts).toBe(attempts);
   });
 
   it("does not call Teams when GitHub fails on an attempt", async () => {

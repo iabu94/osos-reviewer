@@ -56,3 +56,24 @@ export function resolveCompanionBranch(input: {
     reason: "ticket_match",
   };
 }
+
+/**
+ * Every candidate with a branch for the ticket; when none has one, the first
+ * candidate on the fallback branch.
+ */
+export function selectCompanions<T>(input: {
+  candidates: Array<{ repo: T; branches: string[] }>;
+  ticketId: string;
+  fallbackBranch: string;
+}): Array<{ repo: T; branch: string; usedFallback: boolean; reason: string }> {
+  const resolved = input.candidates.map(({ repo, branches }) => ({
+    repo,
+    ...resolveCompanionBranch({
+      branches,
+      ticketId: input.ticketId,
+      fallbackBranch: input.fallbackBranch,
+    }),
+  }));
+  const matched = resolved.filter((r) => !r.usedFallback);
+  return matched.length > 0 ? matched : resolved.slice(0, 1);
+}
