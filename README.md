@@ -49,11 +49,11 @@ The Nest API, orchestrator, git worktrees, and Claude Code run on the host. Dock
 npm install
 cp .env.example .env   # edit REPOS_JSON / paths; REPOS_JSON is single-quoted JSON
 # Set NGROK_AUTHTOKEN in .env if you will use the tunnel profile
-docker compose up -d                  # db + ollama; pulls embeddinggemma via ollama-init
-docker compose --profile tunnel up -d # also starts ngrok → host :3080 (needs NGROK_AUTHTOKEN)
 claude auth login                     # once, Claude Pro on this machine
-npm start                             # Nest Teams app on :3080
+npm start                             # starts db, ollama and ngrok, then the Nest Teams app on :3080
 ```
+
+`npm start` first runs a `prestart` script: it waits for Postgres to be healthy, then runs `npm run up` (the whole Compose stack, including the `tunnel` profile; `ollama-init` pulls embeddinggemma). Docker must be running, and the public ngrok tunnel opens on every start (it needs `NGROK_AUTHTOKEN`). To start only the API, use `npm run start:teams -w @osos-reviewer/api`. To start only db + ollama, use `docker compose up -d`.
 
 The Nest Teams app and orchestrator CLI load `.env` via `tsx --env-file=../../.env`. Knowledge ingest and code-intel `index-baseline` load the repo-root `.env` via `dotenv`.
 
@@ -259,7 +259,7 @@ Teams messages that mention **ReviewBot** and include a GitHub pull request URL 
 
 ```bash
 npm start
-# or: npm run start:teams -w @osos-reviewer/api
+# API only (no Docker or tunnel startup): npm run start:teams -w @osos-reviewer/api
 ```
 
 | Route | Response |
