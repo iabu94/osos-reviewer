@@ -78,6 +78,8 @@ export interface AppConfig {
     port: number;
   };
   githubToken?: string;
+  /** Secret for verifying GitHub \`X-Hub-Signature-256\` on POST /github-hook. */
+  githubWebhookSecret?: string;
   /** When true, Teams worker posts a COMMENT review to the trigger GitHub PR. */
   githubReviewDelivery: boolean;
   maxConcurrentReviews: number;

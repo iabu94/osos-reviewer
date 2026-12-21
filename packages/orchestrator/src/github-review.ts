@@ -14,11 +14,17 @@ export class GithubDeliveryError extends Error {
   }
 }
 
+export type GithubReviewLabel =
+  | typeof ORP_REVIEW_PENDING_LABEL
+  | typeof ORP_REVIEW_COMPLETED_LABEL;
+
 export type GithubReviewPostResult = {
   status: "created" | "skipped";
   title: string;
   headSha: string;
   htmlUrl?: string;
+  /** orp-review label applied after delivery; null when the review failed. */
+  label?: GithubReviewLabel | null;
 };
 
 export type GithubReviewPoster = {
@@ -28,8 +34,14 @@ export type GithubReviewPoster = {
   }): Promise<GithubReviewPostResult>;
 };
 
-/** Applied to the trigger PR after a completed review is delivered to GitHub. */
-export const AI_REVIEW_COMPLETED_LABEL = "ai-review:completed";
+/** Applied when a completed review reported findings (a COMMENT review is posted). */
+export const ORP_REVIEW_PENDING_LABEL = "orp-review:pending";
+/** Applied when a completed review reported no findings (no review is posted). */
+export const ORP_REVIEW_COMPLETED_LABEL = "orp-review:completed";
+export const ORP_REVIEW_LABELS = [
+  ORP_REVIEW_PENDING_LABEL,
+  ORP_REVIEW_COMPLETED_LABEL,
+] as const;
 
 function githubHeaders(token: string): HeadersInit {
   return {
@@ -38,27 +50,67 @@ function githubHeaders(token: string): HeadersInit {
   };
 }
 
-async function addCompletedLabel(opts: {
+type LabelTarget = {
   owner: string;
   repo: string;
   number: number;
   token: string;
   fetchImpl: typeof fetch;
-}): Promise<void> {
-  const labelsUrl = `https://api.github.com/repos/${opts.owner}/${opts.repo}/issues/${opts.number}/labels`;
-  const res = await opts.fetchImpl(labelsUrl, {
+};
+
+function labelsUrl(t: LabelTarget): string {
+  return `https://api.github.com/repos/${t.owner}/${t.repo}/issues/${t.number}/labels`;
+}
+
+async function addLabel(t: LabelTarget, label: GithubReviewLabel): Promise<void> {
+  const res = await t.fetchImpl(labelsUrl(t), {
     method: "POST",
     headers: {
-      ...githubHeaders(opts.token),
+      ...githubHeaders(t.token),
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ labels: [AI_REVIEW_COMPLETED_LABEL] }),
+    body: JSON.stringify({ labels: [label] }),
   });
   if (!res.ok) {
     throw new GithubDeliveryError(
-      `add label failed with status ${res.status}`,
+      `add label ${label} failed with status ${res.status}`,
     );
   }
+}
+
+async function removeLabel(
+  t: LabelTarget,
+  label: GithubReviewLabel,
+): Promise<void> {
+  const res = await t.fetchImpl(
+    `${labelsUrl(t)}/${encodeURIComponent(label)}`,
+    {
+      method: "DELETE",
+      headers: githubHeaders(t.token),
+    },
+  );
+  // 404: the label is not on the PR (or does not exist in the repo).
+  if (!res.ok && res.status !== 404) {
+    throw new GithubDeliveryError(
+      `remove label ${label} failed with status ${res.status}`,
+    );
+  }
+}
+
+async function applyLabelState(
+  t: LabelTarget,
+  label: GithubReviewLabel,
+): Promise<void> {
+  const opposite =
+    label === ORP_REVIEW_PENDING_LABEL
+      ? ORP_REVIEW_COMPLETED_LABEL
+      : ORP_REVIEW_PENDING_LABEL;
+  await addLabel(t, label);
+  await removeLabel(t, opposite);
+}
+
+export function hasFindings(result: ReviewResult): boolean {
+  return (result.report?.findings?.length ?? 0) > 0;
 }
 
 export function createGithubReviewPoster(opts: {
@@ -73,66 +125,82 @@ export function createGithubReviewPoster(opts: {
         token: opts.token,
         fetchImpl,
       });
+      const target: LabelTarget = {
+        owner: details.owner,
+        repo: details.repo,
+        number: details.number,
+        token: opts.token,
+        fetchImpl,
+      };
+      const base = { title: details.title, headSha: details.headSha };
 
-      const listUrl = `https://api.github.com/repos/${details.owner}/${details.repo}/pulls/${details.number}/reviews`;
-      const listRes = await fetchImpl(listUrl, {
-        headers: githubHeaders(opts.token),
-      });
-      if (!listRes.ok) {
-        throw new GithubDeliveryError(
-          `list reviews failed with status ${listRes.status}`,
-        );
-      }
-      const existing = (await listRes.json()) as Array<{ body?: string | null }>;
-      const marker = reviewIdMarker(result.reviewId);
-      const alreadyPosted = existing.some((r) =>
-        (r.body ?? "").includes(marker),
-      );
-
-      let out: GithubReviewPostResult;
-      if (alreadyPosted) {
-        out = {
-          status: "skipped",
-          title: details.title,
-          headSha: details.headSha,
-        };
-      } else {
-        const payload = buildGithubReviewPayload(result, details);
-        const postRes = await fetchImpl(listUrl, {
-          method: "POST",
-          headers: {
-            ...githubHeaders(opts.token),
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify(payload),
-        });
-        if (!postRes.ok) {
-          throw new GithubDeliveryError(
-            `create review failed with status ${postRes.status}`,
-          );
-        }
-        const created = (await postRes.json()) as { html_url?: string };
-        out = {
-          status: "created",
-          title: details.title,
-          headSha: details.headSha,
-          ...(typeof created.html_url === "string"
-            ? { htmlUrl: created.html_url }
-            : {}),
-        };
+      if (result.status !== "completed") {
+        // Failed reviews: post the failure COMMENT review, never label.
+        const posted = await postCommentReview(details, result);
+        return { ...posted, label: null };
       }
 
-      if (result.status === "completed") {
-        await addCompletedLabel({
-          owner: details.owner,
-          repo: details.repo,
-          number: details.number,
-          token: opts.token,
-          fetchImpl,
-        });
+      if (!hasFindings(result)) {
+        // Clean review: no GitHub review is posted; mark completed.
+        await applyLabelState(target, ORP_REVIEW_COMPLETED_LABEL);
+        return { status: "skipped", ...base, label: ORP_REVIEW_COMPLETED_LABEL };
       }
 
-      return out;
+      const posted = await postCommentReview(details, result);
+      await applyLabelState(target, ORP_REVIEW_PENDING_LABEL);
+      return { ...posted, label: ORP_REVIEW_PENDING_LABEL };
     },
   };
+
+  async function postCommentReview(
+    details: Awaited<ReturnType<typeof fetchGithubPullDetails>>,
+    result: ReviewResult,
+  ): Promise<GithubReviewPostResult> {
+    const listUrl = `https://api.github.com/repos/${details.owner}/${details.repo}/pulls/${details.number}/reviews`;
+    const listRes = await fetchImpl(listUrl, {
+      headers: githubHeaders(opts.token),
+    });
+    if (!listRes.ok) {
+      throw new GithubDeliveryError(
+        `list reviews failed with status ${listRes.status}`,
+      );
+    }
+    const existing = (await listRes.json()) as Array<{ body?: string | null }>;
+    const marker = reviewIdMarker(result.reviewId);
+    const alreadyPosted = existing.some((r) =>
+      (r.body ?? "").includes(marker),
+    );
+
+    if (alreadyPosted) {
+      return {
+        status: "skipped",
+        title: details.title,
+        headSha: details.headSha,
+      };
+    }
+
+    const payload = buildGithubReviewPayload(result, details);
+    const postRes = await fetchImpl(listUrl, {
+      method: "POST",
+      headers: {
+        ...githubHeaders(opts.token),
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify(payload),
+    });
+    if (!postRes.ok) {
+      throw new GithubDeliveryError(
+        `create review failed with status ${postRes.status}`,
+      );
+    }
+    const created = (await postRes.json()) as { html_url?: string };
+    return {
+      status: "created",
+      title: details.title,
+      headSha: details.headSha,
+      ...(typeof created.html_url === "string"
+        ? { htmlUrl: created.html_url }
+        : {}),
+    };
+  }
 }

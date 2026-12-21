@@ -667,6 +667,154 @@ describeDb("createReviewWorker", () => {
       }),
     );
   });
+
+  it("GitHub-triggered review skips the Teams reply but delivers the GitHub review", async () => {
+    const messenger = createFakeTeamsMessenger();
+    const posted: string[] = [];
+    const worker = createReviewWorker({
+      pool,
+      config: { ...baseConfig(), githubReviewDelivery: true, reviewRetryMax: 0 },
+      messenger,
+      githubReviewPoster: {
+        async postReview(input) {
+          posted.push(input.result.status);
+          return { status: "created" };
+        },
+      },
+      runReview: async (req) => {
+        expect(req.teamsConversationRef).toBeUndefined();
+        return {
+          reviewId: req.reviewId,
+          status: "completed",
+          report: { summary: NO_FINDINGS_SUMMARY, findings: [] },
+        };
+      },
+      buildReviewDeps: async () => fakeDeps,
+      maxConcurrent: 1,
+      retryMax: 0,
+    });
+    await worker.enqueue({
+      prUrl,
+      idempotencyKey: "github:pr@sha",
+      teamsConversationRef: null,
+      source: "github",
+    });
+    await worker.drain();
+    expect(posted).toEqual(["completed"]);
+    expect(messenger.sent).toHaveLength(0);
+    const row = await getReviewByIdempotencyKey(pool, "github:pr@sha");
+    expect(row?.status).toBe("completed");
+    expect(row?.teams_conversation_ref).toBeNull();
+  });
+
+  it("GitHub-triggered failed review is recorded without a Teams reply", async () => {
+    const messenger = createFakeTeamsMessenger();
+    const worker = createReviewWorker({
+      pool,
+      config: { ...baseConfig(), githubReviewDelivery: true, reviewRetryMax: 0 },
+      messenger,
+      githubReviewPoster: {
+        async postReview() {
+          return { status: "created" };
+        },
+      },
+      runReview: async (req) => ({
+        reviewId: req.reviewId,
+        status: "failed",
+        error: { code: "claude_failed", message: "boom" },
+      }),
+      buildReviewDeps: async () => fakeDeps,
+      maxConcurrent: 1,
+      retryMax: 0,
+    });
+    await worker.enqueue({
+      prUrl,
+      idempotencyKey: "github:pr@sha-fail",
+      source: "github",
+    });
+    await worker.drain();
+    expect(messenger.sent).toHaveLength(0);
+    const row = await getReviewByIdempotencyKey(pool, "github:pr@sha-fail");
+    expect(row?.status).toBe("failed");
+  });
+
+  it("GitHub duplicate delivery (same PR URL + head SHA) does not run twice", async () => {
+    let runs = 0;
+    const messenger = createFakeTeamsMessenger();
+    const worker = createReviewWorker({
+      pool,
+      config: { ...baseConfig(), reviewRetryMax: 0 },
+      messenger,
+      runReview: async (req) => {
+        runs++;
+        return {
+          reviewId: req.reviewId,
+          status: "completed",
+          report: { summary: NO_FINDINGS_SUMMARY, findings: [] },
+        };
+      },
+      buildReviewDeps: async () => fakeDeps,
+      maxConcurrent: 1,
+      retryMax: 0,
+    });
+    const key = "github:https://github.com/acme/be/pull/1@abc";
+    const a = await worker.enqueue({ prUrl, idempotencyKey: key, source: "github" });
+    await worker.drain();
+    const b = await worker.enqueue({ prUrl, idempotencyKey: key, source: "github" });
+    await worker.drain();
+    expect(a.duplicated).toBe(false);
+    expect(b.duplicated).toBe(true);
+    expect(b.reviewId).toBe(a.reviewId);
+    expect(runs).toBe(1);
+    expect(messenger.sent).toHaveLength(0);
+  });
+
+  it("GitHub-triggered review survives a GitHub delivery error without crashing", async () => {
+    const messenger = createFakeTeamsMessenger();
+    const worker = createReviewWorker({
+      pool,
+      config: { ...baseConfig(), githubReviewDelivery: true, reviewRetryMax: 0 },
+      messenger,
+      githubReviewPoster: {
+        async postReview() {
+          throw new GithubDeliveryError("add label failed with status 500");
+        },
+      },
+      runReview: async (req) => ({
+        reviewId: req.reviewId,
+        status: "completed",
+        report: { summary: NO_FINDINGS_SUMMARY, findings: [] },
+      }),
+      buildReviewDeps: async () => fakeDeps,
+      maxConcurrent: 1,
+      retryMax: 0,
+    });
+    await worker.enqueue({ prUrl, idempotencyKey: "github:delivery-err", source: "github" });
+    await expect(worker.drain()).resolves.toBeUndefined();
+    const row = await getReviewByIdempotencyKey(pool, "github:delivery-err");
+    expect(row?.status).toBe("failed");
+    expect(row?.error_code).toBe("github_delivery_failed");
+    expect(messenger.sent).toHaveLength(0);
+  });
+
+  it("drain resolves and records failure when runReview throws unexpectedly", async () => {
+    const worker = createReviewWorker({
+      pool,
+      config: { ...baseConfig(), reviewRetryMax: 0 },
+      messenger: createFakeTeamsMessenger(),
+      runReview: async () => {
+        throw new Error("unexpected");
+      },
+      buildReviewDeps: async () => fakeDeps,
+      maxConcurrent: 1,
+      retryMax: 0,
+    });
+    await worker.enqueue({ prUrl, idempotencyKey: "github:throw", source: "github" });
+    await expect(worker.drain()).resolves.toBeUndefined();
+    const row = await getReviewByIdempotencyKey(pool, "github:throw");
+    expect(row?.status).toBe("failed");
+    expect(row?.error_code).toBe("worker_error");
+  });
 });
 
 function deferred<T = void>() {

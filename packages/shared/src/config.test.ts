@@ -232,4 +232,12 @@ describe("loadConfig", () => {
       }).githubReviewDelivery,
     ).toBe(false);
   });
+
+  it("loads GITHUB_WEBHOOK_SECRET when set", () => {
+    expect(loadConfig({ ...baseEnv }).githubWebhookSecret).toBeUndefined();
+    expect(
+      loadConfig({ ...baseEnv, GITHUB_WEBHOOK_SECRET: "hook-secret" })
+        .githubWebhookSecret,
+    ).toBe("hook-secret");
+  });
 });

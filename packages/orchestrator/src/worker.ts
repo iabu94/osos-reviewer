@@ -95,11 +95,16 @@ export type ReviewWorkerDeps = {
   retryMax?: number;
 };
 
+export type ReviewTriggerSource = "teams" | "github";
+
 export type EnqueueInput = {
   prUrl: string;
   idempotencyKey: string;
-  teamsConversationRef: TeamsConversationRef;
+  /** Null/omitted for reviews triggered without a Teams conversation (GitHub webhook). */
+  teamsConversationRef?: TeamsConversationRef | null;
   reviewId?: string;
+  /** Defaults to "teams" when a conversation ref is given, otherwise "github". */
+  source?: ReviewTriggerSource;
 };
 
 export type ReviewWorker = {
@@ -141,10 +146,12 @@ export function createReviewWorker(deps: ReviewWorkerDeps): ReviewWorker {
   const runJob = async (
     reviewId: string,
     prUrl: string,
-    teamsConversationRef: TeamsConversationRef,
+    teamsConversationRef: TeamsConversationRef | null,
+    source: ReviewTriggerSource,
   ) => {
+    const replyToTeams = source !== "github" && teamsConversationRef != null;
     await semaphore.acquire();
-    logger.info("review started", { reviewId, prUrl });
+    logger.info("review started", { reviewId, prUrl, source });
     try {
       let last: ReviewResult | undefined;
       let githubDelivered = false;
@@ -152,7 +159,7 @@ export function createReviewWorker(deps: ReviewWorkerDeps): ReviewWorker {
       for (let attempt = 0; attempt <= retryMax; attempt++) {
         await markReviewRunning(deps.pool, reviewId);
         last = await deps.runReview(
-          { prUrl, reviewId, teamsConversationRef },
+          { prUrl, reviewId, teamsConversationRef: teamsConversationRef ?? undefined },
           await deps.buildReviewDeps(prUrl),
         );
 
@@ -187,7 +194,10 @@ export function createReviewWorker(deps: ReviewWorkerDeps): ReviewWorker {
           }
         }
 
-        if (last.status !== "failed" || last.error?.code !== "github_delivery_failed") {
+        if (
+          replyToTeams &&
+          (last.status !== "failed" || last.error?.code !== "github_delivery_failed")
+        ) {
           try {
             if (!githubPost && deps.config.githubToken) {
               try {
@@ -213,7 +223,7 @@ export function createReviewWorker(deps: ReviewWorkerDeps): ReviewWorker {
               status: last.status,
             });
             await deps.messenger.reply(
-              teamsConversationRef,
+              teamsConversationRef!,
               buildReviewAdaptiveCard(last, {
                 prUrl,
                 prTitle: githubPost?.title || undefined,
@@ -265,11 +275,19 @@ export function createReviewWorker(deps: ReviewWorkerDeps): ReviewWorker {
   const schedule = (
     reviewId: string,
     prUrl: string,
-    teamsConversationRef: TeamsConversationRef,
+    teamsConversationRef: TeamsConversationRef | null,
+    source: ReviewTriggerSource,
   ) => {
-    const job = runJob(reviewId, prUrl, teamsConversationRef).finally(() => {
-      inFlight.delete(job);
-    });
+    const job = runJob(reviewId, prUrl, teamsConversationRef, source)
+      .catch((err: unknown) => {
+        // runJob already terminalizes its own errors; this guards the process
+        // against anything thrown outside that handling (unattended operation).
+        const message = err instanceof Error ? err.message : String(err);
+        logger.error("review job crashed", { reviewId, err: message });
+      })
+      .finally(() => {
+        inFlight.delete(job);
+      });
     inFlight.add(job);
   };
 
@@ -281,7 +299,7 @@ export function createReviewWorker(deps: ReviewWorkerDeps): ReviewWorker {
         reviewId,
         idempotencyKey: input.idempotencyKey,
         prUrl: input.prUrl,
-        teamsConversationRef: input.teamsConversationRef,
+        teamsConversationRef: input.teamsConversationRef ?? null,
       });
 
       if (
@@ -293,7 +311,14 @@ export function createReviewWorker(deps: ReviewWorkerDeps): ReviewWorker {
 
       const effectiveReviewId =
         claimed.kind === "existing" ? claimed.reviewId : claimed.reviewId;
-      schedule(effectiveReviewId, input.prUrl, input.teamsConversationRef);
+      const source =
+        input.source ?? (input.teamsConversationRef ? "teams" : "github");
+      schedule(
+        effectiveReviewId,
+        input.prUrl,
+        input.teamsConversationRef ?? null,
+        source,
+      );
       return { reviewId: effectiveReviewId, duplicated: false };
     },
 

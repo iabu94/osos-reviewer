@@ -22,17 +22,40 @@ export {
   createGithubReviewPoster,
   GithubDeliveryError,
 } from "./github-review.js";
+export {
+  ORP_REVIEW_PENDING_LABEL,
+  ORP_REVIEW_COMPLETED_LABEL,
+  ORP_REVIEW_LABELS,
+} from "./github-review.js";
 export type {
   GithubReviewPoster,
   GithubReviewPostResult,
+  GithubReviewLabel,
 } from "./github-review.js";
+export {
+  handleGithubWebhook,
+  verifyGithubSignature,
+  githubReviewIdempotencyKey,
+} from "./github-webhook.js";
+export type {
+  GithubWebhookWorker,
+  GithubWebhookRequest,
+  GithubWebhookResult,
+  HandleGithubWebhookOpts,
+} from "./github-webhook.js";
 export {
   buildGithubReviewPayload,
   reviewIdMarker,
 } from "./github-review-markdown.js";
 export { createLogger } from "./log.js";
+export type { ReviewLogger } from "./log.js";
 export { createReviewWorker } from "./worker.js";
-export type { ReviewWorker, ReviewWorkerDeps, EnqueueInput } from "./worker.js";
+export type {
+  ReviewWorker,
+  ReviewWorkerDeps,
+  EnqueueInput,
+  ReviewTriggerSource,
+} from "./worker.js";
 export {
   createTeamsRuntime,
   resolveMcpLaunch,

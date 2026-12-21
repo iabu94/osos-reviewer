@@ -153,6 +153,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
       port: teamsPort,
     },
     githubToken: env.GITHUB_TOKEN || undefined,
+    githubWebhookSecret: env.GITHUB_WEBHOOK_SECRET || undefined,
     githubReviewDelivery:
       Boolean(env.GITHUB_TOKEN) && env.GITHUB_REVIEW_DELIVERY !== "false",
     maxConcurrentReviews,
