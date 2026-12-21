@@ -3,7 +3,7 @@ import { migrate } from "./migrate.js";
 
 const { Pool } = pg;
 
-export type { Pool };
+export type Pool = pg.Pool;
 
 export function createPool(databaseUrl: string): pg.Pool {
   return new Pool({ connectionString: databaseUrl });

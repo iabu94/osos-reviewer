@@ -1,262 +1,266 @@
 import { describe, expect, it } from "vitest";
 import {
-  AI_REVIEW_COMPLETED_LABEL,
+  ORP_REVIEW_COMPLETED_LABEL,
+  ORP_REVIEW_PENDING_LABEL,
   createGithubReviewPoster,
   GithubDeliveryError,
 } from "../src/github-review.js";
 import { reviewIdMarker } from "../src/github-review-markdown.js";
+import type { ReviewResult } from "@osos-reviewer/shared";
 
 function jsonResponse(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status });
 }
 
-describe("createGithubReviewPoster", () => {
-  it("creates COMMENT review with commit_id and marker", async () => {
-    const posts: Array<{ url: string; body: unknown }> = [];
-    const labelPosts: Array<{ url: string; body: unknown }> = [];
-    const fetchImpl = async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/pulls/1") && !url.includes("/reviews") && !url.includes("/files")) {
-        return jsonResponse({
-          title: "feat: demo",
-          head: { ref: "feat", sha: "abc123" },
-          base: { ref: "main" },
-        });
-      }
-      if (url.includes("/pulls/1/files")) {
-        return jsonResponse([{ filename: "src/A.cs" }]);
-      }
-      if (url.includes("/pulls/1/reviews") && (!init?.method || init.method === "GET")) {
-        return jsonResponse([]);
-      }
-      if (url.includes("/pulls/1/reviews") && init?.method === "POST") {
-        const body = JSON.parse(String(init.body));
-        posts.push({ url, body });
-        return jsonResponse(
-          {
-            id: 99,
-            html_url:
-              "https://github.com/acme/be/pull/1#pullrequestreview-99",
-          },
-          201,
-        );
-      }
-      if (url.includes("/issues/1/labels") && init?.method === "POST") {
-        const body = JSON.parse(String(init.body));
-        labelPosts.push({ url, body });
-        return jsonResponse([{ name: AI_REVIEW_COMPLETED_LABEL }], 200);
-      }
-      throw new Error(`unexpected ${url} ${init?.method}`);
-    };
+type Call = { method: string; url: string; body?: unknown };
 
-    const poster = createGithubReviewPoster({ token: "t", fetchImpl });
-    const out = await poster.postReview({
-      prUrl: "https://github.com/acme/be/pull/1",
-      result: {
-        reviewId: "rev1",
-        status: "completed",
-        report: { summary: "ok", findings: [] },
-      },
-    });
+type FakeOpts = {
+  existingReviews?: Array<{ body?: string }>;
+  /** Status returned by DELETE label calls, keyed by decoded label name. */
+  deleteStatus?: Record<string, number>;
+  addLabelStatus?: number;
+  createReviewStatus?: number;
+};
+
+function fakeGithub(opts: FakeOpts = {}) {
+  const calls: Call[] = [];
+  const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    const method = (init?.method ?? "GET").toUpperCase();
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+    calls.push({ method, url, ...(body !== undefined ? { body } : {}) });
+    if (url.endsWith("/pulls/1")) {
+      return jsonResponse({
+        title: "feat: demo",
+        head: { ref: "feat", sha: "abc123" },
+        base: { ref: "main" },
+      });
+    }
+    if (url.includes("/pulls/1/files")) {
+      return jsonResponse([{ filename: "src/A.cs" }]);
+    }
+    if (url.endsWith("/pulls/1/reviews") && method === "GET") {
+      return jsonResponse(opts.existingReviews ?? []);
+    }
+    if (url.endsWith("/pulls/1/reviews") && method === "POST") {
+      const status = opts.createReviewStatus ?? 201;
+      if (status >= 400) return new Response("fail", { status });
+      return jsonResponse(
+        {
+          id: 99,
+          html_url: "https://github.com/acme/be/pull/1#pullrequestreview-99",
+        },
+        status,
+      );
+    }
+    if (url.endsWith("/issues/1/labels") && method === "POST") {
+      const status = opts.addLabelStatus ?? 200;
+      return status >= 400 ? new Response("fail", { status }) : jsonResponse([], status);
+    }
+    const del = url.match(/\/issues\/1\/labels\/(.+)$/);
+    if (del && method === "DELETE") {
+      const label = decodeURIComponent(del[1]!);
+      const status = opts.deleteStatus?.[label] ?? 200;
+      return status === 204 || status >= 400
+        ? new Response(null, { status })
+        : jsonResponse([], status);
+    }
+    throw new Error(`unexpected ${method} ${url}`);
+  }) as typeof fetch;
+  return { calls, fetchImpl };
+}
+
+const prUrl = "https://github.com/acme/be/pull/1";
+const labelsBase = "https://api.github.com/repos/acme/be/issues/1/labels";
+
+const finding = {
+  category: "coding_standard" as const,
+  severity: "high" as const,
+  confidence: "confirmed" as const,
+  title: "Missing null check",
+  description: "desc",
+  evidence: "evidence",
+  repo: "acme/be",
+  filePath: "src/A.cs",
+  lineStart: 10,
+};
+
+const withFindings: ReviewResult = {
+  reviewId: "rev1",
+  status: "completed",
+  report: { summary: "one issue", findings: [finding] },
+};
+const noFindings: ReviewResult = {
+  reviewId: "rev1",
+  status: "completed",
+  report: { summary: "ok", findings: [] },
+};
+const failed: ReviewResult = {
+  reviewId: "rev1",
+  status: "failed",
+  error: { code: "claude_timeout", message: "timed out" },
+};
+
+function reviewPosts(calls: Call[]) {
+  return calls.filter((c) => c.method === "POST" && c.url.endsWith("/pulls/1/reviews"));
+}
+function labelOps(calls: Call[]) {
+  return calls
+    .filter((c) => c.url.includes("/issues/1/labels"))
+    .map((c) => ({
+      method: c.method,
+      target:
+        c.method === "POST"
+          ? (c.body as { labels: string[] }).labels.join(",")
+          : decodeURIComponent(c.url.split("/labels/")[1]!),
+    }));
+}
+
+describe("createGithubReviewPoster orp-review label workflow", () => {
+  it("findings: posts one COMMENT review with inline comments, adds pending, removes completed", async () => {
+    const gh = fakeGithub();
+    const poster = createGithubReviewPoster({ token: "t", fetchImpl: gh.fetchImpl });
+    const out = await poster.postReview({ prUrl, result: withFindings });
 
     expect(out).toEqual({
       status: "created",
       title: "feat: demo",
       headSha: "abc123",
       htmlUrl: "https://github.com/acme/be/pull/1#pullrequestreview-99",
+      label: ORP_REVIEW_PENDING_LABEL,
     });
+    const posts = reviewPosts(gh.calls);
     expect(posts).toHaveLength(1);
-    expect(posts[0]!.body).toMatchObject({
-      event: "COMMENT",
-      commit_id: "abc123",
-    });
-    expect((posts[0]!.body as { body: string }).body).toContain(
-      reviewIdMarker("rev1"),
-    );
-    expect(labelPosts).toEqual([
-      {
-        url: "https://api.github.com/repos/acme/be/issues/1/labels",
-        body: { labels: [AI_REVIEW_COMPLETED_LABEL] },
-      },
+    expect(posts[0]!.body).toMatchObject({ event: "COMMENT", commit_id: "abc123" });
+    const payload = posts[0]!.body as { body: string; comments: unknown[] };
+    expect(payload.body).toContain(reviewIdMarker("rev1"));
+    expect(payload.comments).toHaveLength(1);
+    expect(labelOps(gh.calls)).toEqual([
+      { method: "POST", target: ORP_REVIEW_PENDING_LABEL },
+      { method: "DELETE", target: ORP_REVIEW_COMPLETED_LABEL },
     ]);
+    const del = gh.calls.find((c) => c.method === "DELETE")!;
+    expect(del.url).toBe(`${labelsBase}/orp-review%3Acompleted`);
+    expect(gh.calls.some((c) => c.url.includes("graphql"))).toBe(false);
   });
 
-  it("skips review post but still labels completed reviews", async () => {
-    let reviewPostCount = 0;
-    const labelPosts: unknown[] = [];
-    const fetchImpl = async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/pulls/1") && !url.includes("/reviews") && !url.includes("/files")) {
-        return jsonResponse({
-          title: "feat: demo",
-          head: { ref: "feat", sha: "abc123" },
-          base: { ref: "main" },
-        });
-      }
-      if (url.includes("/pulls/1/files")) {
-        return jsonResponse([]);
-      }
-      if (url.includes("/pulls/1/reviews") && (!init?.method || init.method === "GET")) {
-        return jsonResponse([
-          { id: 1, body: `prior\n${reviewIdMarker("rev1")}\n` },
-        ]);
-      }
-      if (url.includes("/pulls/1/reviews") && init?.method === "POST") {
-        reviewPostCount++;
-        return jsonResponse({}, 201);
-      }
-      if (url.includes("/issues/1/labels") && init?.method === "POST") {
-        labelPosts.push(JSON.parse(String(init.body)));
-        return jsonResponse([{ name: AI_REVIEW_COMPLETED_LABEL }], 200);
-      }
-      throw new Error(`unexpected ${url}`);
-    };
-
-    const poster = createGithubReviewPoster({ token: "t", fetchImpl });
-    const out = await poster.postReview({
-      prUrl: "https://github.com/acme/be/pull/1",
-      result: {
-        reviewId: "rev1",
-        status: "completed",
-        report: { summary: "ok", findings: [] },
-      },
-    });
+  it("no findings: posts NO review, adds completed, removes pending", async () => {
+    const gh = fakeGithub();
+    const poster = createGithubReviewPoster({ token: "t", fetchImpl: gh.fetchImpl });
+    const out = await poster.postReview({ prUrl, result: noFindings });
 
     expect(out).toEqual({
       status: "skipped",
       title: "feat: demo",
       headSha: "abc123",
+      label: ORP_REVIEW_COMPLETED_LABEL,
     });
-    expect(reviewPostCount).toBe(0);
-    expect(labelPosts).toEqual([{ labels: [AI_REVIEW_COMPLETED_LABEL] }]);
+    expect(reviewPosts(gh.calls)).toHaveLength(0);
+    expect(gh.calls.some((c) => c.url.endsWith("/pulls/1/reviews"))).toBe(false);
+    expect(labelOps(gh.calls)).toEqual([
+      { method: "POST", target: ORP_REVIEW_COMPLETED_LABEL },
+      { method: "DELETE", target: ORP_REVIEW_PENDING_LABEL },
+    ]);
+    const del = gh.calls.find((c) => c.method === "DELETE")!;
+    expect(del.url).toBe(`${labelsBase}/orp-review%3Apending`);
   });
 
-  it("does not label failed reviews", async () => {
-    const labelPosts: unknown[] = [];
-    const fetchImpl = async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/pulls/1") && !url.includes("/reviews") && !url.includes("/files")) {
-        return jsonResponse({
-          title: "feat: demo",
-          head: { ref: "feat", sha: "abc123" },
-          base: { ref: "main" },
-        });
-      }
-      if (url.includes("/pulls/1/files")) {
-        return jsonResponse([]);
-      }
-      if (url.includes("/pulls/1/reviews") && (!init?.method || init.method === "GET")) {
-        return jsonResponse([]);
-      }
-      if (url.includes("/pulls/1/reviews") && init?.method === "POST") {
-        return jsonResponse({ id: 99 }, 201);
-      }
-      if (url.includes("/issues/1/labels") && init?.method === "POST") {
-        labelPosts.push(JSON.parse(String(init.body)));
-        return jsonResponse([], 200);
-      }
-      throw new Error(`unexpected ${url}`);
-    };
+  it("no findings: completed review without a report is treated as clean", async () => {
+    const gh = fakeGithub();
+    const poster = createGithubReviewPoster({ token: "t", fetchImpl: gh.fetchImpl });
+    const out = await poster.postReview({
+      prUrl,
+      result: { reviewId: "rev1", status: "completed" },
+    });
+    expect(out.label).toBe(ORP_REVIEW_COMPLETED_LABEL);
+    expect(reviewPosts(gh.calls)).toHaveLength(0);
+  });
 
-    const poster = createGithubReviewPoster({ token: "t", fetchImpl });
-    await poster.postReview({
-      prUrl: "https://github.com/acme/be/pull/1",
-      result: {
-        reviewId: "rev1",
-        status: "failed",
-        error: { code: "claude_timeout", message: "timed out" },
+  it("failed review: posts failure COMMENT review and applies no orp-review label", async () => {
+    const gh = fakeGithub();
+    const poster = createGithubReviewPoster({ token: "t", fetchImpl: gh.fetchImpl });
+    const out = await poster.postReview({ prUrl, result: failed });
+
+    expect(out.label).toBeNull();
+    expect(reviewPosts(gh.calls)).toHaveLength(1);
+    expect(labelOps(gh.calls)).toEqual([]);
+  });
+
+  it("idempotent skip retry with findings: does not re-post review but still sets pending", async () => {
+    const gh = fakeGithub({
+      existingReviews: [{ body: `prior\n${reviewIdMarker("rev1")}\n` }],
+    });
+    const poster = createGithubReviewPoster({ token: "t", fetchImpl: gh.fetchImpl });
+    const out = await poster.postReview({ prUrl, result: withFindings });
+
+    expect(out.status).toBe("skipped");
+    expect(out.label).toBe(ORP_REVIEW_PENDING_LABEL);
+    expect(reviewPosts(gh.calls)).toHaveLength(0);
+    expect(labelOps(gh.calls)).toEqual([
+      { method: "POST", target: ORP_REVIEW_PENDING_LABEL },
+      { method: "DELETE", target: ORP_REVIEW_COMPLETED_LABEL },
+    ]);
+  });
+
+  it("idempotent skip retry without findings: no review, sets completed", async () => {
+    const gh = fakeGithub({
+      existingReviews: [{ body: reviewIdMarker("rev1") }],
+    });
+    const poster = createGithubReviewPoster({ token: "t", fetchImpl: gh.fetchImpl });
+    const out = await poster.postReview({ prUrl, result: noFindings });
+    expect(out.label).toBe(ORP_REVIEW_COMPLETED_LABEL);
+    expect(reviewPosts(gh.calls)).toHaveLength(0);
+    expect(labelOps(gh.calls).map((o) => o.target)).toEqual([
+      ORP_REVIEW_COMPLETED_LABEL,
+      ORP_REVIEW_PENDING_LABEL,
+    ]);
+  });
+
+  it("ignores 404 when removing the opposite label", async () => {
+    const gh = fakeGithub({
+      deleteStatus: {
+        [ORP_REVIEW_COMPLETED_LABEL]: 404,
+        [ORP_REVIEW_PENDING_LABEL]: 404,
       },
     });
-
-    expect(labelPosts).toEqual([]);
+    const poster = createGithubReviewPoster({ token: "t", fetchImpl: gh.fetchImpl });
+    await expect(poster.postReview({ prUrl, result: withFindings })).resolves.toMatchObject({
+      label: ORP_REVIEW_PENDING_LABEL,
+    });
+    await expect(poster.postReview({ prUrl, result: noFindings })).resolves.toMatchObject({
+      label: ORP_REVIEW_COMPLETED_LABEL,
+    });
   });
 
-  it("throws GithubDeliveryError on 500", async () => {
-    const fetchImpl = async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/pulls/1") && !url.includes("/reviews") && !url.includes("/files")) {
-        return jsonResponse({
-          head: { ref: "feat", sha: "abc123" },
-          base: { ref: "main" },
-        });
-      }
-      if (url.includes("/pulls/1/files")) {
-        return jsonResponse([]);
-      }
-      if (url.includes("/pulls/1/reviews") && (!init?.method || init.method === "GET")) {
-        return jsonResponse([]);
-      }
-      if (url.includes("/pulls/1/reviews") && init?.method === "POST") {
-        return new Response("fail", { status: 500 });
-      }
-      throw new Error(`unexpected ${url}`);
-    };
-
-    const poster = createGithubReviewPoster({ token: "t", fetchImpl });
+  it("throws GithubDeliveryError when removing the opposite label fails with 500", async () => {
+    const gh = fakeGithub({ deleteStatus: { [ORP_REVIEW_COMPLETED_LABEL]: 500 } });
+    const poster = createGithubReviewPoster({ token: "t", fetchImpl: gh.fetchImpl });
     await expect(
-      poster.postReview({
-        prUrl: "https://github.com/acme/be/pull/1",
-        result: {
-          reviewId: "rev1",
-          status: "completed",
-          report: { summary: "ok", findings: [] },
-        },
-      }),
+      poster.postReview({ prUrl, result: withFindings }),
     ).rejects.toMatchObject({
       name: "GithubDeliveryError",
       code: "github_delivery_failed",
+      message: expect.stringContaining("remove label orp-review:completed failed"),
     });
+  });
+
+  it("throws GithubDeliveryError when adding a label fails", async () => {
+    const gh = fakeGithub({ addLabelStatus: 500 });
+    const poster = createGithubReviewPoster({ token: "t", fetchImpl: gh.fetchImpl });
     await expect(
-      poster.postReview({
-        prUrl: "https://github.com/acme/be/pull/1",
-        result: {
-          reviewId: "rev1",
-          status: "completed",
-          report: { summary: "ok", findings: [] },
-        },
-      }),
+      poster.postReview({ prUrl, result: noFindings }),
+    ).rejects.toMatchObject({
+      code: "github_delivery_failed",
+      message: expect.stringContaining("add label orp-review:completed failed"),
+    });
+  });
+
+  it("throws GithubDeliveryError on review create 500 and does not label", async () => {
+    const gh = fakeGithub({ createReviewStatus: 500 });
+    const poster = createGithubReviewPoster({ token: "t", fetchImpl: gh.fetchImpl });
+    await expect(
+      poster.postReview({ prUrl, result: withFindings }),
     ).rejects.toBeInstanceOf(GithubDeliveryError);
-  });
-
-  it("throws GithubDeliveryError when labeling fails", async () => {
-    const fetchImpl = async (input: RequestInfo | URL, init?: RequestInit) => {
-      const url = String(input);
-      if (url.endsWith("/pulls/1") && !url.includes("/reviews") && !url.includes("/files")) {
-        return jsonResponse({
-          title: "feat: demo",
-          head: { ref: "feat", sha: "abc123" },
-          base: { ref: "main" },
-        });
-      }
-      if (url.includes("/pulls/1/files")) {
-        return jsonResponse([]);
-      }
-      if (url.includes("/pulls/1/reviews") && (!init?.method || init.method === "GET")) {
-        return jsonResponse([]);
-      }
-      if (url.includes("/pulls/1/reviews") && init?.method === "POST") {
-        return jsonResponse({ id: 99 }, 201);
-      }
-      if (url.includes("/issues/1/labels") && init?.method === "POST") {
-        return new Response("fail", { status: 500 });
-      }
-      throw new Error(`unexpected ${url}`);
-    };
-
-    const poster = createGithubReviewPoster({ token: "t", fetchImpl });
-    await expect(
-      poster.postReview({
-        prUrl: "https://github.com/acme/be/pull/1",
-        result: {
-          reviewId: "rev1",
-          status: "completed",
-          report: { summary: "ok", findings: [] },
-        },
-      }),
-    ).rejects.toMatchObject({
-      name: "GithubDeliveryError",
-      code: "github_delivery_failed",
-      message: expect.stringContaining("add label failed"),
-    });
+    expect(labelOps(gh.calls)).toEqual([]);
   });
 });

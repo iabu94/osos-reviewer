@@ -1,0 +1,268 @@
+import { createHmac } from "node:crypto";
+import { describe, expect, it, vi } from "vitest";
+import {
+  githubReviewIdempotencyKey,
+  handleGithubWebhook,
+  verifyGithubSignature,
+  type GithubWebhookWorker,
+} from "../src/github-webhook.js";
+
+const secret = "gh-webhook-secret";
+const repos = [
+  { githubRepo: "pbsgears/ososerp" },
+  { githubRepo: "pbsgears/ososerp-web" },
+  {},
+];
+
+function sign(body: Buffer | string, key = secret): string {
+  return `sha256=${createHmac("sha256", key).update(body).digest("hex")}`;
+}
+
+function prPayload(overrides: {
+  action?: string;
+  draft?: boolean;
+  fullName?: string;
+  labels?: unknown[];
+  headSha?: string;
+  omitHead?: boolean;
+} = {}) {
+  return {
+    action: overrides.action ?? "opened",
+    number: 42,
+    pull_request: {
+      number: 42,
+      draft: overrides.draft ?? false,
+      html_url: `https://github.com/${overrides.fullName ?? "pbsgears/ososerp"}/pull/42`,
+      labels: overrides.labels ?? [],
+      ...(overrides.omitHead ? {} : { head: { sha: overrides.headSha ?? "deadbeef" } }),
+    },
+    repository: { full_name: overrides.fullName ?? "pbsgears/ososerp" },
+  };
+}
+
+function fakeWorker(impl?: GithubWebhookWorker["enqueue"]) {
+  const calls: Parameters<GithubWebhookWorker["enqueue"]>[0][] = [];
+  const worker: GithubWebhookWorker = {
+    async enqueue(input) {
+      calls.push(input);
+      if (impl) return impl(input);
+      return { reviewId: "rid-gh", duplicated: false };
+    },
+  };
+  return { worker, calls };
+}
+
+async function send(
+  payload: unknown,
+  opts: {
+    event?: string;
+    signature?: string | null;
+    secret?: string | undefined;
+    worker?: GithubWebhookWorker;
+    raw?: string;
+    delivery?: string;
+  } = {},
+) {
+  const raw = opts.raw ?? JSON.stringify(payload);
+  const body = Buffer.from(raw, "utf8");
+  const signature =
+    opts.signature === null ? undefined : (opts.signature ?? sign(body));
+  const { worker, calls } = fakeWorker();
+  const result = await handleGithubWebhook(
+    {
+      headers: {
+        signature,
+        event: opts.event ?? "pull_request",
+        delivery: opts.delivery ?? "delivery-1",
+      },
+      rawBody: body,
+    },
+    {
+      secret: "secret" in opts ? opts.secret : secret,
+      repos,
+      worker: opts.worker ?? worker,
+    },
+  );
+  return { result, calls };
+}
+
+describe("verifyGithubSignature", () => {
+  it("accepts a valid sha256 signature", () => {
+    const body = Buffer.from("{}");
+    expect(verifyGithubSignature(body, sign(body), secret)).toBe(true);
+  });
+  it("rejects wrong secret, missing header, wrong prefix, and malformed hex", () => {
+    const body = Buffer.from("{}");
+    expect(verifyGithubSignature(body, sign(body, "other"), secret)).toBe(false);
+    expect(verifyGithubSignature(body, undefined, secret)).toBe(false);
+    expect(verifyGithubSignature(body, "sha1=abc", secret)).toBe(false);
+    expect(verifyGithubSignature(body, "sha256=zz", secret)).toBe(false);
+    expect(verifyGithubSignature(body, sign(body), "")).toBe(false);
+    expect(verifyGithubSignature(body, sign(body), undefined)).toBe(false);
+  });
+  it("rejects a signature computed over a different body", () => {
+    expect(verifyGithubSignature(Buffer.from("{\"a\":1}"), sign("{}"), secret)).toBe(false);
+  });
+});
+
+describe("handleGithubWebhook", () => {
+  it("returns 401 when signature is missing", async () => {
+    const { result, calls } = await send(prPayload(), { signature: null });
+    expect(result.status).toBe(401);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("returns 401 when signature is invalid", async () => {
+    const { result, calls } = await send(prPayload(), { signature: sign("{}", "wrong") });
+    expect(result.status).toBe(401);
+    expect(calls).toHaveLength(0);
+  });
+
+  it("fails closed with 401 when GITHUB_WEBHOOK_SECRET is not configured", async () => {
+    const body = Buffer.from(JSON.stringify(prPayload()));
+    for (const s of [undefined, ""]) {
+      const { result, calls } = await send(prPayload(), {
+        secret: s,
+        signature: sign(body, ""),
+      });
+      expect(result.status).toBe(401);
+      expect(calls).toHaveLength(0);
+    }
+  });
+
+  it("answers ping with 200", async () => {
+    const { result, calls } = await send({ zen: "Keep it logically awesome." }, { event: "ping" });
+    expect(result).toEqual({ status: 200, body: { ok: true, event: "ping" } });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("ignores non pull_request events", async () => {
+    const { result, calls } = await send({}, { event: "issue_comment" });
+    expect(result.status).toBe(200);
+    expect(result.body).toMatchObject({ status: "ignored", reason: "unsupported_event" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each(["opened", "ready_for_review"])(
+    "accepts non-draft pull_request %s and enqueues without Teams context",
+    async (action) => {
+      const { result, calls } = await send(prPayload({ action }));
+      expect(result.status).toBe(202);
+      expect(result.body).toEqual({
+        status: "accepted",
+        reviewId: "rid-gh",
+        duplicated: false,
+        prUrl: "https://github.com/pbsgears/ososerp/pull/42",
+      });
+      expect(calls).toEqual([
+        {
+          prUrl: "https://github.com/pbsgears/ososerp/pull/42",
+          idempotencyKey: "github:https://github.com/pbsgears/ososerp/pull/42@deadbeef",
+          teamsConversationRef: null,
+          source: "github",
+        },
+      ]);
+    },
+  );
+
+  it.each([
+    "synchronize",
+    "labeled",
+    "unlabeled",
+    "closed",
+    "edited",
+    "converted_to_draft",
+    "review_requested",
+    "reopened",
+  ])("ignores pull_request action %s", async (action) => {
+    const { result, calls } = await send(prPayload({ action }));
+    expect(result.status).toBe(200);
+    expect(result.body).toMatchObject({ status: "ignored", reason: "unsupported_action", action });
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each(["opened", "ready_for_review"])("ignores draft PRs (%s)", async (action) => {
+    const { result, calls } = await send(prPayload({ action, draft: true }));
+    expect(result.body).toMatchObject({ status: "ignored", reason: "draft_pull_request" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it.each(["orp-review:pending", "orp-review:completed"])(
+    "ignores PRs already labeled %s",
+    async (label) => {
+      const { result, calls } = await send(
+        prPayload({ labels: [{ id: 1, name: "bug" }, { id: 2, name: label }] }),
+      );
+      expect(result.body).toMatchObject({ status: "ignored", reason: "already_reviewed", label });
+      expect(calls).toHaveLength(0);
+    },
+  );
+
+  it("does not treat gb-review labels as already reviewed", async () => {
+    const { result, calls } = await send(
+      prPayload({ labels: [{ name: "gb-review:pending" }] }),
+    );
+    expect(result.status).toBe(202);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("ignores repositories not configured in REPOS_JSON", async () => {
+    const { result, calls } = await send(prPayload({ fullName: "someone/else" }));
+    expect(result.body).toMatchObject({ status: "ignored", reason: "unconfigured_repository" });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("matches repository.full_name case-insensitively", async () => {
+    const { result, calls } = await send(prPayload({ fullName: "PBSGears/OSOSERP-Web" }));
+    expect(result.status).toBe(202);
+    expect(calls).toHaveLength(1);
+  });
+
+  it("ignores malformed JSON and incomplete payloads without throwing", async () => {
+    const bad = await send(null, { raw: "{not json" });
+    expect(bad.result.body).toMatchObject({ status: "ignored", reason: "invalid_payload" });
+    const arr = await send(null, { raw: "[]" });
+    expect(arr.result.body).toMatchObject({ status: "ignored", reason: "invalid_payload" });
+    const noPr = await send({ action: "opened", repository: { full_name: "pbsgears/ososerp" } });
+    expect(noPr.result.body).toMatchObject({ status: "ignored", reason: "invalid_payload" });
+    const noHead = await send(prPayload({ omitHead: true }));
+    expect(noHead.result.body).toMatchObject({ status: "ignored", reason: "invalid_payload" });
+    expect([bad, arr, noPr, noHead].every((r) => r.calls.length === 0)).toBe(true);
+  });
+
+  it("returns 500 without throwing when enqueue fails (e.g. DB down)", async () => {
+    const error = vi.fn();
+    const body = Buffer.from(JSON.stringify(prPayload()));
+    const result = await handleGithubWebhook(
+      { headers: { signature: sign(body), event: "pull_request" }, rawBody: body },
+      {
+        secret,
+        repos,
+        worker: {
+          enqueue: async () => {
+            throw new Error("connection refused");
+          },
+        },
+        logger: { info() {}, warn() {}, error },
+      },
+    );
+    expect(result).toEqual({ status: 500, body: { error: "internal_error" } });
+    expect(error).toHaveBeenCalled();
+  });
+
+  it("reports duplicated deliveries returned by the worker", async () => {
+    const { worker } = fakeWorker(async () => ({ reviewId: "rid-gh", duplicated: true }));
+    const { result } = await send(prPayload(), { worker });
+    expect(result.status).toBe(202);
+    expect(result.body).toMatchObject({ duplicated: true, reviewId: "rid-gh" });
+  });
+
+  it("builds a stable idempotency key from PR URL and head SHA", () => {
+    expect(githubReviewIdempotencyKey("https://github.com/A/B/pull/1", "sha1")).toBe(
+      "github:https://github.com/a/b/pull/1@sha1",
+    );
+    expect(githubReviewIdempotencyKey("https://github.com/A/B/pull/1", "sha2")).not.toBe(
+      githubReviewIdempotencyKey("https://github.com/A/B/pull/1", "sha1"),
+    );
+  });
+});

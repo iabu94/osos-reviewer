@@ -115,6 +115,7 @@ curl -s http://localhost:11434/v1/embeddings \
 | `TEAMS_BOT_APP_ID` / `TEAMS_BOT_PASSWORD` | Bot Connector OAuth alternative (unused when flow URL is set) |
 | `TEAMS_WEBHOOK_PORT` | `3080` |
 | `GITHUB_TOKEN` | resolves PR head/base via GitHub API (required for Teams path) |
+| `GITHUB_WEBHOOK_SECRET` | secret of the GitHub repository webhook for `POST /github-hook`; when unset the endpoint returns `401` for every request |
 | `MAX_CONCURRENT_REVIEWS` | `2` |
 | `REVIEW_RETRY_MAX` | `2` |
 | `NGROK_AUTHTOKEN` | required only for `docker compose --profile tunnel` |
@@ -271,14 +272,37 @@ npm start
 
 **Behavior:** The webhook returns **202 immediately**; the in-process worker runs `runReview`, builds a compact Adaptive Card (`AI review of owner/repo#n`, PR title, Head / Status / Findings, **Open GitHub review**), and posts it to the originating thread via **Power Automate** (`TEAMS_REPLY_FLOW_URL`) or Bot Connector when bot credentials are set. Detailed findings are posted on the GitHub PR when delivery is enabled. The flow receives JSON with `serviceUrl`, `conversationId`, `activityId`, `replyToId`, `contentType`, and `card`. **Idempotency** uses Teams activity id or a hash of conversation + PR URL (`reviews.idempotency_key`); duplicate terminal reviews return `duplicated: true` without re-running. **Concurrency** is enforced with a semaphore (`MAX_CONCURRENT_REVIEWS`).
 
+## GitHub webhook
+
+GitHub can trigger reviews directly by sending repository webhooks to `POST /github-hook` on the same Nest server as `/teams-hook` (port `TEAMS_WEBHOOK_PORT`, default 3080).
+
+**GitHub webhook settings:** Payload URL `https://<public-host>/github-hook`, content type `application/json`, a secret (same value as `GITHUB_WEBHOOK_SECRET`), and events limited to **Pull requests**.
+
+| Condition | Response |
+|-----------|----------|
+| Missing/invalid `X-Hub-Signature-256`, or `GITHUB_WEBHOOK_SECRET` unset | `401` `{ "error": "unauthorized" }` |
+| `X-GitHub-Event: ping` | `200` `{ "ok": true, "event": "ping" }` |
+| `pull_request` with `action` `opened` or `ready_for_review`, `draft: false`, configured repo, no `orp-review:*` label | `202` `{ "status": "accepted", "reviewId", "duplicated", "prUrl" }` |
+| Any other event or `pull_request` action (`synchronize`, `labeled`, `closed`, `edited`, `converted_to_draft`, …), draft PRs, PRs already labeled `orp-review:pending` / `orp-review:completed`, repositories whose `repository.full_name` is not a `githubRepo` in `REPOS_JSON` (case-insensitive), malformed payloads | `200` `{ "status": "ignored", "reason": "…" }` |
+| Enqueue failure (e.g. database unavailable) | `500` `{ "error": "internal_error" }` (logged; the server keeps running) |
+
+**Authentication:** the raw body is verified against `X-Hub-Signature-256` (`sha256=<hex>` HMAC-SHA256 keyed by `GITHUB_WEBHOOK_SECRET`) with a constant-time comparison.
+
+**Behavior:** the endpoint returns **202 immediately** and the shared in-process review worker runs `runReview` under the same `MAX_CONCURRENT_REVIEWS` semaphore and graceful-shutdown drain as Teams. **Idempotency** uses `github:<pr url>@<head sha>` as `reviews.idempotency_key`, so redeliveries of the same PR at the same head commit return `duplicated: true` without re-running. GitHub-triggered reviews have no Teams conversation, so the worker **skips the Teams Adaptive Card reply** and only performs GitHub PR review delivery and labeling. Errors while reviewing or delivering are logged and recorded on the review row; they do not crash the server.
+
 ## GitHub PR review delivery
 
 When `GITHUB_TOKEN` is set and `GITHUB_REVIEW_DELIVERY` is not `false`, the Teams worker also posts a GitHub **`COMMENT`** pull-request review to the trigger PR (never `APPROVE` / `REQUEST_CHANGES`). Delivery order is GitHub then Teams.
 
 - **Summary body** includes the review summary (or exact `NO_FINDINGS_SUMMARY` / failure code) plus an HTML marker `<!-- review-orchestrator:reviewId=… -->` used for idempotent skip on retries.
 - **Inline comments** (max 20) only for findings whose path is on the PR files list, with a positive `lineStart`, and whose `repo` matches the trigger PR (`owner/repo` or bare `repo`) or is omitted. Cross-repo / missing-line findings stay in the review body only.
-- **Label** `ai-review:completed` is applied to the PR after a successful (`completed`) review delivery (including idempotent skip retries). Failed reviews are not labeled.
-- Local CLI `runReview` does **not** post to GitHub; only the Teams worker path does.
+- **Labels** use a two-state `orp-review:*` workflow (all via the GitHub REST labels API):
+  - Review `completed` **with findings** → one `COMMENT` review (summary + inline comments) is posted, `orp-review:pending` is added and `orp-review:completed` is removed if present.
+  - Review `completed` **with no findings** → **no** GitHub review is posted; `orp-review:completed` is added and `orp-review:pending` is removed if present.
+  - Review `failed` → the failure `COMMENT` review is posted as before and **no** `orp-review:*` label is applied.
+  - Idempotent skip retries (review already posted for this `reviewId`) apply the same label state. Removing a label that is not on the PR (`404`) is ignored.
+  - The labels replace the former `ai-review:completed` label.
+- Local CLI `runReview` does **not** post to GitHub; only the worker path (Teams or GitHub webhook) does.
 - Set `GITHUB_REVIEW_DELIVERY=false` to keep Teams-only delivery.
 
 ## Packages

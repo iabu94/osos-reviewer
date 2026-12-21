@@ -4,19 +4,22 @@ import { NestFactory } from "@nestjs/core";
 import type { NestExpressApplication } from "@nestjs/platform-express";
 import { createTeamsRuntime } from "@osos-reviewer/orchestrator";
 import { RuntimeShutdownService } from "./runtime-shutdown.service.js";
+import { GithubController } from "./github.controller.js";
 import { TeamsController } from "./teams.controller.js";
 import {
   TEAMS_RUNTIME_SHUTDOWN,
   TEAMS_WEBHOOK_LOGGER,
   TEAMS_WEBHOOK_SECRET,
   TEAMS_WEBHOOK_WORKER,
+  GITHUB_WEBHOOK_SECRET,
+  GITHUB_WEBHOOK_REPOS,
 } from "./review-tokens.js";
 
 async function bootstrap(): Promise<void> {
   const runtime = await createTeamsRuntime(process.env);
 
   @Module({
-    controllers: [TeamsController],
+    controllers: [TeamsController, GithubController],
     providers: [
       {
         provide: TEAMS_WEBHOOK_SECRET,
@@ -34,6 +37,14 @@ async function bootstrap(): Promise<void> {
         provide: TEAMS_RUNTIME_SHUTDOWN,
         useValue: runtime.shutdown,
       },
+      {
+        provide: GITHUB_WEBHOOK_SECRET,
+        useValue: runtime.config.githubWebhookSecret ?? "",
+      },
+      {
+        provide: GITHUB_WEBHOOK_REPOS,
+        useValue: runtime.config.repos,
+      },
       RuntimeShutdownService,
     ],
   })
@@ -46,10 +57,16 @@ async function bootstrap(): Promise<void> {
   app.enableShutdownHooks();
 
   await app.listen(runtime.config.teams.port);
-  runtime.logger.info("teams webhook listening", {
+  runtime.logger.info("webhook server listening", {
     port: runtime.config.teams.port,
     host: "nest",
+    routes: ["POST /teams-hook", "POST /github-hook", "GET /healthz"],
   });
+  if (!runtime.config.githubWebhookSecret) {
+    runtime.logger.warn(
+      "GITHUB_WEBHOOK_SECRET is not set; POST /github-hook rejects every request with 401",
+    );
+  }
 }
 
 void bootstrap().catch((err) => {

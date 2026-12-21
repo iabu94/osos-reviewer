@@ -44,7 +44,7 @@ export async function fetchGithubPullDetails(
   let filesUrl: string | null =
     `https://api.github.com/repos/${owner}/${repo}/pulls/${number}/files?per_page=100`;
   while (filesUrl) {
-    const filesRes = await fetchImpl(filesUrl, {
+    const filesRes: Response = await fetchImpl(filesUrl, {
       headers: githubHeaders(opts.token),
     });
     if (!filesRes.ok) {
