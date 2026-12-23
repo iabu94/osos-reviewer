@@ -1,7 +1,9 @@
-import type { ReviewResult } from "@osos-reviewer/shared";
+import type { FindingSeverity, ReviewResult } from "@osos-reviewer/shared";
 import { fetchGithubPullDetails } from "./github-pr.js";
 import {
   buildGithubReviewPayload,
+  DEFAULT_MIN_ACTIONABLE_SEVERITY,
+  partitionFindings,
   reviewIdMarker,
 } from "./github-review-markdown.js";
 
@@ -34,9 +36,9 @@ export type GithubReviewPoster = {
   }): Promise<GithubReviewPostResult>;
 };
 
-/** Applied when a completed review reported findings (a COMMENT review is posted). */
+/** Applied when a completed review reported actionable findings (a COMMENT review is posted). */
 export const ORP_REVIEW_PENDING_LABEL = "orp-review:pending";
-/** Applied when a completed review reported no findings (no review is posted). */
+/** Applied when a completed review reported no actionable findings (no review is posted). */
 export const ORP_REVIEW_COMPLETED_LABEL = "orp-review:completed";
 export const ORP_REVIEW_LABELS = [
   ORP_REVIEW_PENDING_LABEL,
@@ -113,11 +115,29 @@ export function hasFindings(result: ReviewResult): boolean {
   return (result.report?.findings?.length ?? 0) > 0;
 }
 
+/**
+ * True when the review has at least one finding at or above `minActionableSeverity`
+ * (default `medium`). Low/info-only reviews are not actionable.
+ */
+export function hasActionableFindings(
+  result: ReviewResult,
+  minActionableSeverity: FindingSeverity = DEFAULT_MIN_ACTIONABLE_SEVERITY,
+): boolean {
+  return (
+    partitionFindings(result.report?.findings ?? [], minActionableSeverity)
+      .actionable.length > 0
+  );
+}
+
 export function createGithubReviewPoster(opts: {
   token: string;
   fetchImpl?: typeof fetch;
+  /** Minimum severity posted inline and required for orp-review:pending (default `medium`). */
+  minActionableSeverity?: FindingSeverity;
 }): GithubReviewPoster {
   const fetchImpl = opts.fetchImpl ?? fetch;
+  const minActionableSeverity =
+    opts.minActionableSeverity ?? DEFAULT_MIN_ACTIONABLE_SEVERITY;
 
   return {
     async postReview({ prUrl, result }) {
@@ -140,8 +160,8 @@ export function createGithubReviewPoster(opts: {
         return { ...posted, label: null };
       }
 
-      if (!hasFindings(result)) {
-        // Clean review: no GitHub review is posted; mark completed.
+      if (!hasActionableFindings(result, minActionableSeverity)) {
+        // Clean or minor-only review: no GitHub review is posted; mark completed.
         await applyLabelState(target, ORP_REVIEW_COMPLETED_LABEL);
         return { status: "skipped", ...base, label: ORP_REVIEW_COMPLETED_LABEL };
       }
@@ -179,7 +199,9 @@ export function createGithubReviewPoster(opts: {
       };
     }
 
-    const payload = buildGithubReviewPayload(result, details);
+    const payload = buildGithubReviewPayload(result, details, {
+      minActionableSeverity,
+    });
     const postRes = await fetchImpl(listUrl, {
       method: "POST",
       headers: {

@@ -4,7 +4,7 @@ export {
   TicketUnresolvedError,
   UnknownRepositoryError,
 } from "./errors.js";
-export { NO_FINDINGS_SUMMARY } from "./types.js";
+export { FINDING_SEVERITY_ORDER, NO_FINDINGS_SUMMARY } from "./types.js";
 export type {
   AppConfig,
   CodeRelationshipRecord,

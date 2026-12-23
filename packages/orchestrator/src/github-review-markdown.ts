@@ -1,5 +1,7 @@
 import {
+  FINDING_SEVERITY_ORDER,
   NO_FINDINGS_SUMMARY,
+  type FindingSeverity,
   type ReviewFinding,
   type ReviewResult,
 } from "@osos-reviewer/shared";
@@ -8,6 +10,39 @@ import type { GithubPullDetails } from "./github-pr.js";
 export const GITHUB_REVIEW_MARKER_PREFIX =
   "<!-- review-orchestrator:reviewId=";
 export const MAX_INLINE_COMMENTS = 20;
+/** Default minimum severity that is posted inline and marks a PR orp-review:pending. */
+export const DEFAULT_MIN_ACTIONABLE_SEVERITY: FindingSeverity = "medium";
+
+export type GithubReviewBuildOptions = {
+  /** Findings below this severity are minor notes, never inline comments. */
+  minActionableSeverity?: FindingSeverity;
+};
+
+function severityRank(severity: string): number {
+  const rank = (FINDING_SEVERITY_ORDER as readonly string[]).indexOf(severity);
+  // Unknown severities are treated as actionable so nothing is silently hidden.
+  return rank === -1 ? FINDING_SEVERITY_ORDER.length : rank;
+}
+
+export function isActionableFinding(
+  finding: Pick<ReviewFinding, "severity">,
+  minActionableSeverity: FindingSeverity = DEFAULT_MIN_ACTIONABLE_SEVERITY,
+): boolean {
+  return severityRank(finding.severity) >= severityRank(minActionableSeverity);
+}
+
+/** Split findings into actionable (>= threshold) and minor (< threshold) findings. */
+export function partitionFindings(
+  findings: readonly ReviewFinding[],
+  minActionableSeverity: FindingSeverity = DEFAULT_MIN_ACTIONABLE_SEVERITY,
+): { actionable: ReviewFinding[]; minor: ReviewFinding[] } {
+  const actionable: ReviewFinding[] = [];
+  const minor: ReviewFinding[] = [];
+  for (const f of findings) {
+    (isActionableFinding(f, minActionableSeverity) ? actionable : minor).push(f);
+  }
+  return { actionable, minor };
+}
 
 export function reviewIdMarker(reviewId: string): string {
   return `${GITHUB_REVIEW_MARKER_PREFIX}${reviewId} -->`;
@@ -115,6 +150,7 @@ function findingBullet(finding: ReviewFinding): string {
 export function buildGithubReviewPayload(
   result: ReviewResult,
   pull: Pick<GithubPullDetails, "owner" | "repo" | "headSha" | "filePaths">,
+  options: GithubReviewBuildOptions = {},
 ): GithubReviewPayload {
   const marker = reviewIdMarker(result.reviewId);
 
@@ -135,8 +171,8 @@ export function buildGithubReviewPayload(
     };
   }
 
-  const findings = result.report?.findings ?? [];
-  if (findings.length === 0) {
+  const allFindings = result.report?.findings ?? [];
+  if (allFindings.length === 0) {
     return {
       commit_id: pull.headSha,
       event: "COMMENT",
@@ -150,6 +186,10 @@ export function buildGithubReviewPayload(
     };
   }
 
+  const { actionable: findings, minor } = partitionFindings(
+    allFindings,
+    options.minActionableSeverity ?? DEFAULT_MIN_ACTIONABLE_SEVERITY,
+  );
   const eligible = findings.filter((f) => isInlineEligible(f, pull));
   const inlineFindings = eligible.slice(0, MAX_INLINE_COMMENTS);
   const overflowCount = eligible.length - inlineFindings.length;
@@ -161,10 +201,14 @@ export function buildGithubReviewPayload(
     marker,
     "",
     result.report?.summary ?? "",
-    "",
-    "### Findings",
-    ...inlineFindings.map(findingBullet),
   ];
+
+  if (findings.length > 0) {
+    bodyParts.push("", "### Findings", ...inlineFindings.map(findingBullet));
+  } else {
+    // Defensive: the poster does not post minor-only reviews, but keep the body honest if built.
+    bodyParts.push("", "### Findings", "No findings at or above the actionable severity threshold.");
+  }
 
   if (bodyOnly.length > 0) {
     bodyParts.push("", "### Other findings", ...bodyOnly.map(findingBullet));
@@ -174,6 +218,18 @@ export function buildGithubReviewPayload(
     bodyParts.push(
       "",
       `${overflowCount} more findings omitted from inline comments`,
+    );
+  }
+
+  if (minor.length > 0) {
+    bodyParts.push(
+      "",
+      "<details>",
+      `<summary>Minor notes (${minor.length})</summary>`,
+      "",
+      ...minor.map(findingBullet),
+      "",
+      "</details>",
     );
   }
 

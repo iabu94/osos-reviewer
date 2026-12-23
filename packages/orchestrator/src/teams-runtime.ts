@@ -122,7 +122,10 @@ export async function createTeamsRuntime(
 
   const githubReviewPoster =
     config.githubReviewDelivery && config.githubToken
-      ? createGithubReviewPoster({ token: config.githubToken })
+      ? createGithubReviewPoster({
+          token: config.githubToken,
+          minActionableSeverity: config.githubReviewMinActionableSeverity,
+        })
       : null;
 
   const worker = createReviewWorker({

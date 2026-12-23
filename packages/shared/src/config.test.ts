@@ -233,6 +233,36 @@ describe("loadConfig", () => {
     ).toBe(false);
   });
 
+  it("GITHUB_REVIEW_MIN_ACTIONABLE_SEVERITY defaults to medium", () => {
+    expect(loadConfig({ ...baseEnv }).githubReviewMinActionableSeverity).toBe("medium");
+    expect(
+      loadConfig({ ...baseEnv, GITHUB_REVIEW_MIN_ACTIONABLE_SEVERITY: "" })
+        .githubReviewMinActionableSeverity,
+    ).toBe("medium");
+  });
+
+  it("GITHUB_REVIEW_MIN_ACTIONABLE_SEVERITY accepts every severity, case-insensitively", () => {
+    for (const sev of ["info", "low", "medium", "high", "critical"] as const) {
+      expect(
+        loadConfig({ ...baseEnv, GITHUB_REVIEW_MIN_ACTIONABLE_SEVERITY: sev })
+          .githubReviewMinActionableSeverity,
+      ).toBe(sev);
+    }
+    expect(
+      loadConfig({ ...baseEnv, GITHUB_REVIEW_MIN_ACTIONABLE_SEVERITY: " LOW " })
+        .githubReviewMinActionableSeverity,
+    ).toBe("low");
+  });
+
+  it("GITHUB_REVIEW_MIN_ACTIONABLE_SEVERITY rejects invalid values", () => {
+    expect(() =>
+      loadConfig({ ...baseEnv, GITHUB_REVIEW_MIN_ACTIONABLE_SEVERITY: "urgent" }),
+    ).toThrow(ConfigError);
+    expect(() =>
+      loadConfig({ ...baseEnv, GITHUB_REVIEW_MIN_ACTIONABLE_SEVERITY: "2" }),
+    ).toThrow(/GITHUB_REVIEW_MIN_ACTIONABLE_SEVERITY must be one of/);
+  });
+
   it("loads GITHUB_WEBHOOK_SECRET when set", () => {
     expect(loadConfig({ ...baseEnv }).githubWebhookSecret).toBeUndefined();
     expect(
