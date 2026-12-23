@@ -12,7 +12,10 @@ import {
   type TeamsWebhookWorker,
 } from "@osos-reviewer/teams";
 import { createLogger } from "./log.js";
-import { resolvePrBranchesViaGithub } from "./github-pr.js";
+import {
+  listCompanionPulls,
+  resolvePrBranchesViaGithub,
+} from "./github-pr.js";
 import { createGithubReviewPoster } from "./github-review.js";
 import type { ReviewDeps } from "./review.js";
 import { runReview } from "./review.js";
@@ -85,6 +88,14 @@ export async function createTeamsRuntime(
           );
         }
         return resolvePrBranchesViaGithub(url, { token: config.githubToken });
+      },
+      listCompanionPulls: async (githubRepo) => {
+        if (!config.githubToken) {
+          throw new Error(
+            "GITHUB_TOKEN is not set; skipping companion PR lookup",
+          );
+        }
+        return listCompanionPulls(githubRepo, { token: config.githubToken });
       },
       listRemoteBranches: async (repoPath) => {
         const { stdout } = await execa("git", ["branch", "-r"], {
