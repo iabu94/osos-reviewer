@@ -171,6 +171,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
     githubReviewDelivery:
       Boolean(env.GITHUB_TOKEN) && env.GITHUB_REVIEW_DELIVERY !== "false",
     githubReviewMinActionableSeverity: minActionableSeverity(env),
+    stackedPrScoping: env.STACKED_PR_SCOPING !== "false",
     maxConcurrentReviews,
     reviewRetryMax,
     largeReview: {

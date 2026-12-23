@@ -1,6 +1,7 @@
 import type { ReviewMetadata, ReviewRequest } from "@osos-reviewer/shared";
 import {
   REPO_CONVENTION_GUIDANCE_LINES,
+  stackedScopeLines,
   UNTRUSTED_CONTENT_GUARD_LINES as GUARD_LINES,
 } from "../prompt.js";
 import { formatCoverage } from "./coverage.js";
@@ -72,6 +73,7 @@ export function buildClusterPrompt(input: {
     `Primary branch: ${input.metadata.primaryBranch}`,
     `Primary HEAD: ${input.metadata.primaryHeadSha ?? "unknown"}`,
     `Target branch: ${input.metadata.targetBranch}`,
+    ...stackedScopeLines(input.metadata),
     `Ticket: ${input.metadata.ticketId ?? "none (no ticket id found in PR title or branch)"}`,
     ...input.metadata.companions.map(
       (c) => `Companion: ${c.repoId} @ ${c.branch} (fallback=${c.usedFallback}, reason=${c.reason})`,
@@ -126,6 +128,7 @@ export function buildMergePrompt(input: {
     `PR URL: ${input.request.prUrl}`,
     `Primary repo: ${input.metadata.primaryRepoId}`,
     `Ticket: ${input.metadata.ticketId ?? "none (no ticket id found in PR title or branch)"}`,
+    ...stackedScopeLines(input.metadata),
     "",
     "--- BEGIN CLUSTER RESULTS ---",
     ...sections,

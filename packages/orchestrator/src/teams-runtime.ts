@@ -14,6 +14,7 @@ import {
 import { createLogger } from "./log.js";
 import {
   listCompanionPulls,
+  listOpenPullsForBase,
   resolvePrBranchesViaGithub,
 } from "./github-pr.js";
 import { createGithubReviewPoster } from "./github-review.js";
@@ -96,6 +97,16 @@ export async function createTeamsRuntime(
           );
         }
         return listCompanionPulls(githubRepo, { token: config.githubToken });
+      },
+      listOpenPulls: async (githubRepo, baseBranch) => {
+        if (!config.githubToken) {
+          throw new Error(
+            "GITHUB_TOKEN is not set; skipping stacked PR lookup",
+          );
+        }
+        return listOpenPullsForBase(githubRepo, baseBranch, {
+          token: config.githubToken,
+        });
       },
       listRemoteBranches: async (repoPath) => {
         const { stdout } = await execa("git", ["branch", "-r"], {

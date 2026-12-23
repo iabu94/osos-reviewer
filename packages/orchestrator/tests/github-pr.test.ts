@@ -3,6 +3,7 @@ import {
   clearCompanionPullsCache,
   fetchGithubPullDetails,
   listCompanionPulls,
+  listOpenPullsForBase,
   resolvePrBranchesViaGithub,
 } from "../src/github-pr.js";
 
@@ -155,5 +156,40 @@ describe("listCompanionPulls", () => {
       listCompanionPulls("acme/fail", { token: "t", fetchImpl }),
     ).resolves.toHaveLength(1);
     expect(calls).toBe(2);
+  });
+});
+
+describe("listOpenPullsForBase", () => {
+  it("lists open PRs for the base branch, follows pagination, and keeps drafts", async () => {
+    const urls: string[] = [];
+    const fetchImpl = (async (url: string) => {
+      urls.push(String(url));
+      if (urls.length === 1) {
+        return new Response(
+          JSON.stringify([
+            { number: 1, draft: false, updated_at: "u1", head: { ref: "a", sha: "a".repeat(40) }, base: { ref: "fsc/v14/sprint-17" } },
+          ]),
+          { status: 200, headers: { link: '<https://api.github.com/repos/acme/web/pulls?page=2>; rel="next"' } },
+        );
+      }
+      return new Response(
+        JSON.stringify([
+          { number: 2, draft: true, updated_at: "u2", head: { ref: "b", sha: "b".repeat(40) }, base: { ref: "fsc/v14/sprint-17" } },
+        ]),
+        { status: 200 },
+      );
+    }) as typeof fetch;
+    const pulls = await listOpenPullsForBase("acme/web", "fsc/v14/sprint-17", { token: "t", fetchImpl });
+    expect(urls[0]).toBe(
+      "https://api.github.com/repos/acme/web/pulls?state=open&base=fsc%2Fv14%2Fsprint-17&per_page=100",
+    );
+    expect(pulls.map((p) => [p.number, p.draft])).toEqual([[1, false], [2, true]]);
+  });
+
+  it("throws on API failure", async () => {
+    const fetchImpl = (async () => new Response("nope", { status: 500 })) as typeof fetch;
+    await expect(
+      listOpenPullsForBase("acme/web", "develop", { token: "t", fetchImpl }),
+    ).rejects.toThrow(/500/);
   });
 });

@@ -87,6 +87,8 @@ export interface AppConfig {
    * (inline comments and orp-review:pending). Default "medium".
    */
   githubReviewMinActionableSeverity?: FindingSeverity;
+  /** Scope stacked PRs to commits on top of their closest open parent PR (default true). */
+  stackedPrScoping: boolean;
   maxConcurrentReviews: number;
   reviewRetryMax: number;
   largeReview: LargeReviewConfig;
@@ -107,6 +109,13 @@ export interface CompanionRef {
   headSha: string;
 }
 
+export interface StackedParentRef {
+  parentPrNumber: number;
+  parentBranch: string;
+  parentHeadSha: string;
+  originalBaseBranch: string;
+}
+
 export interface ReviewMetadata {
   primaryRepoId: string;
   primaryBranch: string;
@@ -117,6 +126,11 @@ export interface ReviewMetadata {
   worktrees: string[];
   diffChars: number;
   primaryHeadSha?: string;
+  /**
+   * Set when the PR is stacked on another open PR and the review diff was
+   * scoped to the commits on top of that parent PR.
+   */
+  stackedParent?: StackedParentRef;
   largeReview?: {
     clusters: number;
     reviewedClusters: number;

@@ -33,6 +33,7 @@ export type {
   ReviewLifecycleStatus,
   ReviewRequest,
   ReviewMetadata,
+  StackedParentRef,
   ReviewResult,
   SymbolType,
   TeamsConversationRef,
