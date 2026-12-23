@@ -24,6 +24,8 @@ export interface DeltaIndexReport {
 export type ListChangedFiles = (opts: {
   worktreePath: string;
   targetBranch: string;
+  /** Stacked parent head: list files changed since this commit instead. */
+  baseSha?: string;
 }) => Promise<{ addedOrModified: string[]; deleted: string[] }>;
 
 /**
@@ -41,6 +43,8 @@ export async function indexPrDelta(opts: {
   rootDir: string;
   targetBranch: string;
   worktreePath: string;
+  /** Stacked parent head commit; scopes the delta to changes since it. */
+  baseSha?: string;
   role: RepoRole;
   listChangedFiles?: ListChangedFiles;
   embedder?: EmbeddingProvider;
@@ -49,6 +53,7 @@ export async function indexPrDelta(opts: {
   const changed = await list({
     worktreePath: opts.worktreePath,
     targetBranch: opts.targetBranch,
+    ...(opts.baseSha ? { baseSha: opts.baseSha } : {}),
   });
   const report: DeltaIndexReport = {
     filesConsidered: changed.addedOrModified.length + changed.deleted.length,

@@ -241,3 +241,18 @@ describe("loadConfig", () => {
     ).toBe("hook-secret");
   });
 });
+
+describe("stackedPrScoping", () => {
+  const baseEnv = {
+    DATABASE_URL: "postgres://x",
+    WORKTREE_ROOT: "/tmp/wt",
+    EMBEDDING_PROVIDER: "fake",
+    REPOS_JSON: JSON.stringify([
+      { id: "be", role: "backend", localPath: "/repos/be", defaultBaseBranch: "develop" },
+    ]),
+  };
+  it("defaults to enabled and is disabled by STACKED_PR_SCOPING=false", () => {
+    expect(loadConfig({ ...baseEnv }).stackedPrScoping).toBe(true);
+    expect(loadConfig({ ...baseEnv, STACKED_PR_SCOPING: "false" }).stackedPrScoping).toBe(false);
+  });
+});

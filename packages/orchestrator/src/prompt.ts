@@ -1,5 +1,19 @@
 import type { ReviewMetadata, ReviewRequest } from "@osos-reviewer/shared";
 
+/** Stacked-PR scoping note shared by the single-pass, cluster, and merge prompts. */
+export function stackedScopeLines(metadata: ReviewMetadata): string[] {
+  const parent = metadata.stackedParent;
+  if (!parent) {
+    return [];
+  }
+  return [
+    `Stacked PR: yes — stacked on open PR #${parent.parentPrNumber} (\`${parent.parentBranch}\` @ ${parent.parentHeadSha}), base branch \`${parent.originalBaseBranch}\`.`,
+    `The focused diff below contains only this PR's own commits on top of #${parent.parentPrNumber} (${parent.parentHeadSha.slice(0, 12)}..HEAD).`,
+    "Review only those changes. Do not report issues in code introduced by the parent PR or earlier stacked PRs, and mention in the summary that the review was scoped to the stacked commits.",
+    "Report file paths and line numbers exactly as they appear in the checked-out HEAD files.",
+  ];
+}
+
 /** Prompt-injection guard shared by every review prompt (single-pass, cluster, merge). */
 export const UNTRUSTED_CONTENT_GUARD_LINES: readonly string[] = [
   "=== UNTRUSTED CONTENT ===",
@@ -58,6 +72,7 @@ export function buildReviewPrompt(input: {
     `Primary branch: ${input.metadata.primaryBranch}`,
     `Primary HEAD: ${input.metadata.primaryHeadSha ?? "unknown"}`,
     `Target branch: ${input.metadata.targetBranch}`,
+    ...stackedScopeLines(input.metadata),
     `Ticket: ${input.metadata.ticketId ?? "none (no ticket id found in PR title or branch)"}`,
     ...input.metadata.companions.map(
       (c) => `Companion: ${c.repoId} @ ${c.branch} (fallback=${c.usedFallback}, reason=${c.reason})`,
