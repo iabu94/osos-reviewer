@@ -264,3 +264,55 @@ describe("createGithubReviewPoster orp-review label workflow", () => {
     expect(labelOps(gh.calls)).toEqual([]);
   });
 });
+
+describe("inline comment 422 fallback", () => {
+  it("reposts the review without inline comments when GitHub rejects a line with 422", async () => {
+    const posts: Array<{ comments: unknown[]; body: string }> = [];
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/pulls/1")) {
+        return jsonResponse({ title: "feat: demo", head: { ref: "feat", sha: "abc123" }, base: { ref: "main" } });
+      }
+      if (url.includes("/pulls/1/files")) return jsonResponse([{ filename: "src/A.cs" }]);
+      if (url.endsWith("/pulls/1/reviews") && method === "GET") return jsonResponse([]);
+      if (url.endsWith("/pulls/1/reviews") && method === "POST") {
+        const body = JSON.parse(String(init!.body));
+        posts.push(body);
+        if (body.comments.length > 0) return new Response("line must be part of the diff", { status: 422 });
+        return jsonResponse({ id: 5, html_url: "https://example/review/5" }, 201);
+      }
+      if (url.includes("/issues/1/labels")) return jsonResponse([]);
+      throw new Error("unexpected " + method + " " + url);
+    }) as typeof fetch;
+    const poster = createGithubReviewPoster({ token: "t", fetchImpl });
+    const out = await poster.postReview({ prUrl, result: withFindings });
+    expect(out.status).toBe("created");
+    expect(posts).toHaveLength(2);
+    expect(posts[0]!.comments.length).toBeGreaterThan(0);
+    expect(posts[1]!.comments).toEqual([]);
+    expect(posts[1]!.body).toContain("Inline comments moved to summary");
+    expect(posts[1]!.body).toContain("src/A.cs:");
+  });
+
+  it("does not retry a 422 when there were no inline comments", async () => {
+    let posts = 0;
+    const fetchImpl = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/pulls/1")) {
+        return jsonResponse({ title: "feat: demo", head: { ref: "feat", sha: "abc123" }, base: { ref: "main" } });
+      }
+      if (url.includes("/pulls/1/files")) return jsonResponse([]);
+      if (url.endsWith("/pulls/1/reviews") && method === "GET") return jsonResponse([]);
+      if (url.endsWith("/pulls/1/reviews") && method === "POST") {
+        posts++;
+        return new Response("bad", { status: 422 });
+      }
+      throw new Error("unexpected " + method + " " + url);
+    }) as typeof fetch;
+    const poster = createGithubReviewPoster({ token: "t", fetchImpl });
+    await expect(poster.postReview({ prUrl, result: withFindings })).rejects.toBeInstanceOf(GithubDeliveryError);
+    expect(posts).toBe(1);
+  });
+});

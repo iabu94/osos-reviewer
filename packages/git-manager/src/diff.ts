@@ -4,30 +4,51 @@ function normalizeTarget(targetBranch: string): string {
   return targetBranch.startsWith("origin/") ? targetBranch : `origin/${targetBranch}`;
 }
 
-export async function focusedDiff(opts: {
+const SHA_RE = /^[0-9a-f]{40}$|^[0-9a-f]{64}$/i;
+
+export type DiffRangeOpts = {
   worktreePath: string;
   targetBranch: string;
-}): Promise<string> {
-  const target = normalizeTarget(opts.targetBranch);
+  /**
+   * Explicit base commit (e.g. a stacked parent PR head). When set, the diff is
+   * `baseSha...HEAD` instead of `origin/<targetBranch>...HEAD`.
+   */
+  baseSha?: string;
+};
 
+/**
+ * Revision range for the focused diff. `A...HEAD` is the diff from
+ * merge-base(A, HEAD) to HEAD; for a stacked parent that is an ancestor of
+ * HEAD this equals `parent..HEAD`.
+ */
+function diffRange(opts: DiffRangeOpts): string {
+  if (opts.baseSha) {
+    if (!SHA_RE.test(opts.baseSha)) {
+      throw new Error(`Invalid baseSha "${opts.baseSha}"`);
+    }
+    return `${opts.baseSha}...HEAD`;
+  }
+  return `${normalizeTarget(opts.targetBranch)}...HEAD`;
+}
+
+export async function focusedDiff(opts: DiffRangeOpts): Promise<string> {
   const { stdout } = await execa(
     "git",
-    ["diff", `${target}...HEAD`, "-U2"],
+    ["diff", diffRange(opts), "-U2"],
     { cwd: opts.worktreePath },
   );
   return stdout;
 }
 
-/** Paths changed on HEAD relative to the merge base with the target branch. */
-export async function listChangedFiles(opts: {
-  worktreePath: string;
-  targetBranch: string;
-}): Promise<{ addedOrModified: string[]; deleted: string[] }> {
-  const target = normalizeTarget(opts.targetBranch);
+/** Paths changed on HEAD relative to the merge base with the target branch (or `baseSha`). */
+export async function listChangedFiles(
+  opts: DiffRangeOpts,
+): Promise<{ addedOrModified: string[]; deleted: string[] }> {
+  const range = diffRange(opts);
   const names = async (filter: string): Promise<string[]> => {
     const { stdout } = await execa(
       "git",
-      ["diff", "--name-only", `--diff-filter=${filter}`, `${target}...HEAD`],
+      ["diff", "--name-only", `--diff-filter=${filter}`, range],
       { cwd: opts.worktreePath },
     );
     return stdout.split("\n").filter((line) => line.length > 0);

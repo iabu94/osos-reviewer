@@ -156,6 +156,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
     githubWebhookSecret: env.GITHUB_WEBHOOK_SECRET || undefined,
     githubReviewDelivery:
       Boolean(env.GITHUB_TOKEN) && env.GITHUB_REVIEW_DELIVERY !== "false",
+    stackedPrScoping: env.STACKED_PR_SCOPING !== "false",
     maxConcurrentReviews,
     reviewRetryMax,
     largeReview: {

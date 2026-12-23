@@ -102,6 +102,7 @@ curl -s http://localhost:11434/v1/embeddings \
 | `REPOS_JSON` | required — single-quoted JSON array of repo configs (`id`, `role`, `localPath`, `defaultBaseBranch`, optional `githubRepo`) |
 | `CLAUDE_CLI_PATH` | `claude` — host binary; authenticate with Pro (`claude auth login`), leave `ANTHROPIC_API_KEY` unset |
 | `COMPANION_FALLBACK_BRANCH` | `origin/develop` |
+| `STACKED_PR_SCOPING` | `true` (set `false` to always diff against the PR base branch) |
 | `REVIEW_TIMEOUT_MS` | `120000` |
 | `REQUIRE_DB` | `false` — set `true` for PR delta indexing during reviews |
 | `KNOWLEDGE_BASE_PATH` | `knowledge-base` (relative to repo root) |
@@ -331,3 +332,7 @@ When `GITHUB_TOKEN` is set and `GITHUB_REVIEW_DELIVERY` is not `false`, the Team
 - Phase 5: `docs/superpowers/plans/2026-11-17-phase5-claude-code-review.md`
 - Phase 6: `docs/superpowers/plans/2026-11-17-phase6-teams-integration.md`
 - Phase 7: `docs/superpowers/plans/2026-11-18-phase7-github-review-delivery.md`
+
+## Stacked PR scoping
+
+When a PR is stacked on another **open** PR in the same repo that targets the same base branch, the review is scoped to the PR's own commits on top of that parent PR instead of the full diff against the base branch. Candidate parents (drafts included) come from `GET /repos/{owner}/{repo}/pulls?state=open&base=<base>`; a candidate head `P` is a strict stack parent when `P` is neither the PR head nor `merge-base(base, head)`, `merge-base(base, head)` is an ancestor of `P`, and `P` is an ancestor of the head. The closest parent (fewest commits to the head; ties by most recently updated, then highest PR number) is used, and the focused diff, PR delta indexing, prompts, and the posted summary use `P..head`. If no parent is found, the GitHub lookup fails, or git checks fail, the review falls back to the normal `base..head` diff. Disable with `STACKED_PR_SCOPING=false`.

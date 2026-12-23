@@ -1,4 +1,4 @@
-import type { CompanionPull } from "@osos-reviewer/git-manager";
+import type { CompanionPull, OpenPull } from "@osos-reviewer/git-manager";
 import type { PrBranches } from "./review.js";
 import { parsePrUrl } from "./review.js";
 
@@ -168,5 +168,67 @@ export async function listCompanionPulls(
       baseRef: p.base!.ref!,
     }));
   companionPullsCache.set(key, { fetchedAt: now(), pulls });
+  return pulls;
+}
+
+/**
+ * Open pull requests of `githubRepo` (`owner/repo`) whose base is `baseBranch`,
+ * via `GET /repos/{owner}/{repo}/pulls?state=open&base=<baseBranch>` (paginated).
+ * Draft PRs are included. Throws on HTTP or network failure; callers treat a
+ * failure as "no stacked parent".
+ */
+export async function listOpenPullsForBase(
+  githubRepo: string,
+  baseBranch: string,
+  opts: { token?: string; fetchImpl?: typeof fetch; maxPages?: number } = {},
+): Promise<OpenPull[]> {
+  const [owner, repo] = githubRepo.split("/");
+  if (!owner || !repo) {
+    throw new Error(`Invalid githubRepo "${githubRepo}"; expected owner/repo`);
+  }
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const maxPages = opts.maxPages ?? 10;
+  const pulls: OpenPull[] = [];
+  let url: string | null =
+    `https://api.github.com/repos/${owner}/${repo}/pulls?state=open&base=${encodeURIComponent(baseBranch)}&per_page=100`;
+  for (let page = 0; url && page < maxPages; page++) {
+    const res: Response = await fetchImpl(url, {
+      headers: opts.token
+        ? githubHeaders(opts.token)
+        : { Accept: "application/vnd.github+json" },
+    });
+    if (!res.ok) {
+      throw new Error(
+        `GitHub open pull request list failed with status ${res.status}`,
+      );
+    }
+    const json = (await res.json()) as Array<{
+      number: number;
+      draft?: boolean;
+      updated_at?: string;
+      head?: { ref?: string; sha?: string };
+      base?: { ref?: string };
+    }>;
+    for (const p of json) {
+      if (!p.head?.ref || !p.head?.sha || !p.base?.ref) continue;
+      pulls.push({
+        number: p.number,
+        draft: p.draft === true,
+        headRef: p.head.ref,
+        headSha: p.head.sha,
+        baseRef: p.base.ref,
+        updatedAt: p.updated_at ?? "",
+      });
+    }
+    const link = res.headers.get("link") ?? res.headers.get("Link");
+    url = null;
+    const next = link
+      ?.split(",")
+      .map((part) => part.trim())
+      .find((part) => part.includes('rel="next"'));
+    if (next) {
+      url = next.match(/<([^>]+)>/)?.[1] ?? null;
+    }
+  }
   return pulls;
 }

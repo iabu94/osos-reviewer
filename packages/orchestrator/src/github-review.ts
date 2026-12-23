@@ -188,6 +188,50 @@ export function createGithubReviewPoster(opts: {
       },
       body: JSON.stringify(payload),
     });
+    if (
+      !postRes.ok &&
+      postRes.status === 422 &&
+      payload.comments.length > 0
+    ) {
+      // GitHub rejects the whole review when an inline comment is not on a
+      // diff line (e.g. a stacked commit later reverted on the PR). Keep the
+      // review by moving the inline comments into the body.
+      const fallback = {
+        ...payload,
+        body: [
+          payload.body,
+          "",
+          "### Inline comments moved to summary (not on a PR diff line)",
+          ...payload.comments.map(
+            (c) =>
+              `- \`${c.path}:${c.start_line ?? c.line}${c.start_line != null ? `-${c.line}` : ""}\`\n\n${c.body}`,
+          ),
+        ].join("\n"),
+        comments: [],
+      };
+      const retryRes = await fetchImpl(listUrl, {
+        method: "POST",
+        headers: {
+          ...githubHeaders(opts.token),
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(fallback),
+      });
+      if (!retryRes.ok) {
+        throw new GithubDeliveryError(
+          `create review failed with status ${postRes.status} (retry without inline comments: ${retryRes.status})`,
+        );
+      }
+      const retried = (await retryRes.json()) as { html_url?: string };
+      return {
+        status: "created",
+        title: details.title,
+        headSha: details.headSha,
+        ...(typeof retried.html_url === "string"
+          ? { htmlUrl: retried.html_url }
+          : {}),
+      };
+    }
     if (!postRes.ok) {
       throw new GithubDeliveryError(
         `create review failed with status ${postRes.status}`,
