@@ -1,7 +1,6 @@
 import { mkdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import {
-  TicketUnresolvedError,
   UnknownRepositoryError,
   type AppConfig,
   type CompanionRef,
@@ -12,8 +11,9 @@ import {
 } from "@osos-reviewer/shared";
 import {
   createWorktree,
-  extractTicketId,
   fetchOrigin,
+  resolvePrTicketIds,
+  type CompanionPull,
   focusedDiff,
   removeWorktree,
   selectCompanions,
@@ -39,6 +39,8 @@ export type PrBranches = {
   primaryBranch: string;
   targetBranch: string;
   headRef: string;
+  /** PR title, used first for ticket extraction when present. */
+  title?: string;
 };
 
 export type ReviewDeps = {
@@ -49,6 +51,11 @@ export type ReviewDeps = {
   mcpServerArgs: string[];
   getPrBranches: (prUrl: string) => Promise<PrBranches>;
   listRemoteBranches: (repoPath: string) => Promise<string[]>;
+  /**
+   * Recent PRs of a companion repo (`owner/repo`), for companion PR matching.
+   * When omitted or failing, companion resolution uses git branches only.
+   */
+  listCompanionPulls?: (githubRepo: string) => Promise<CompanionPull[]>;
   runClaude?: typeof runClaudeReview;
   dbHealth?: (databaseUrl: string) => Promise<{ ok: true; vector: boolean }>;
   indexPrDelta?: typeof indexPrDelta;
@@ -246,34 +253,62 @@ export async function runReview(
     const companionRepos = findCompanionRepos(deps.config, primary.id);
     const branches = await deps.getPrBranches(request.prUrl);
 
-    const ticketId = extractTicketId(
-      branches.headRef,
-      deps.config.ticketPattern,
-    );
+    // Title first, then head branch. No ticket is not fatal: companions then
+    // fall back to the same base branch or the configured default branch.
+    const ticketIds = resolvePrTicketIds({
+      title: branches.title,
+      headRef: branches.headRef,
+      pattern: deps.config.ticketPattern,
+    });
+    const ticketId: string | null = ticketIds[0] ?? null;
     if (!ticketId) {
-      return {
-        reviewId: request.reviewId,
-        status: "failed",
-        error: {
-          code: "ticket_unresolved",
-          message: "Ticket identifier could not be resolved",
-        },
-      };
+      deps.logger?.warn(
+        "no ticket id found in PR title or head branch; using companion fallback branches",
+        { headRef: branches.headRef },
+      );
     }
 
     log("review stage: resolve companion branch");
-    const candidates: Array<{ repo: RepoConfig; branches: string[] }> = [];
+    const candidates: Array<{
+      repo: RepoConfig;
+      branches: string[];
+      pulls?: CompanionPull[];
+      defaultBaseBranch: string;
+      excludePullNumber?: number;
+    }> = [];
     for (const repo of companionRepos) {
       // Fetch first so a ticket branch pushed since the last review is seen.
       await fetchOrigin(repo.localPath);
+      let pulls: CompanionPull[] | undefined;
+      if (ticketIds.length > 0 && repo.githubRepo && deps.listCompanionPulls) {
+        try {
+          pulls = await deps.listCompanionPulls(repo.githubRepo);
+        } catch (err) {
+          deps.logger?.warn(
+            "companion PR lookup failed; falling back to git branch resolution",
+            {
+              repoId: repo.id,
+              err: err instanceof Error ? err.message : String(err),
+            },
+          );
+        }
+      }
       candidates.push({
         repo,
         branches: await deps.listRemoteBranches(repo.localPath),
+        pulls,
+        defaultBaseBranch: repo.defaultBaseBranch,
+        excludePullNumber:
+          repo.id === primary.id || repo.githubRepo === primary.githubRepo
+            ? parsed.number
+            : undefined,
       });
     }
     const selected = selectCompanions({
       candidates,
-      ticketId,
+      ticketIds,
+      ticketPattern: deps.config.ticketPattern,
+      primaryBaseRef: branches.targetBranch,
       fallbackBranch: deps.config.companionFallbackBranch,
     });
 
@@ -522,9 +557,7 @@ export async function runReview(
     const code =
       err instanceof UnknownRepositoryError
         ? err.code
-        : err instanceof TicketUnresolvedError
-          ? err.code
-          : "review_error";
+        : "review_error";
     return {
       reviewId: request.reviewId,
       status: "failed",

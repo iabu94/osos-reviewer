@@ -106,7 +106,8 @@ export interface ReviewMetadata {
   primaryRepoId: string;
   primaryBranch: string;
   targetBranch: string;
-  ticketId: string;
+  /** Primary ticket id, or null when none was found in the title or branch. */
+  ticketId: string | null;
   companions: CompanionRef[];
   worktrees: string[];
   diffChars: number;

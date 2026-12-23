@@ -102,6 +102,12 @@ describe("runReview", () => {
       ]),
     });
 
+    // A primary branch without a ticket id, carrying the same change as feature/ABC-123.
+    const { execa } = await import("execa");
+    await execa("git", ["push", "origin", "feature/ABC-123:refs/heads/chore/cleanup"], {
+      cwd: be.repoPath,
+    });
+
     return { be, fe, app, config, worktreeRoot };
   }
 
@@ -196,7 +202,7 @@ describe("runReview", () => {
     }
   });
 
-  it("fails on unresolved ticket and cleans worktrees", async () => {
+  it("completes without a ticket id and falls back for the companion", async () => {
     const { config, worktreeRoot } = await setupPair();
     const claude = await makeFakeClaudeFixture("success-no-findings.json");
     const result = await runReview(
@@ -204,11 +210,20 @@ describe("runReview", () => {
         prUrl: "https://github.com/acme/backend/pull/2",
         reviewId: "rev-noticket",
       },
-      baseDeps(config, claude, "feature/no-ticket"),
+      // "develop" exists on origin; target branch is also "develop".
+      baseDeps(config, claude, "chore/cleanup"),
     );
 
-    expect(result.status).toBe("failed");
-    expect(result.error?.code).toBe("ticket_unresolved");
+    expect(result.status).toBe("completed");
+    expect(result.metadata?.ticketId).toBeNull();
+    expect(result.metadata?.companions).toEqual([
+      expect.objectContaining({
+        repoId: "fe",
+        branch: "origin/develop",
+        usedFallback: true,
+        reason: "same_base_branch",
+      }),
+    ]);
     await expect(
       access(join(worktreeRoot, "rev-noticket")),
     ).rejects.toThrow();
@@ -320,7 +335,8 @@ describe("runReview", () => {
       expect.objectContaining({
         repoId: "fe",
         usedFallback: true,
-        reason: "no_ticket_branch",
+        // The primary PR targets "develop", which exists in the companion.
+        reason: "same_base_branch",
         branch: "origin/develop",
       }),
     ]);
@@ -661,5 +677,244 @@ describe("runReview", () => {
     expect(result.status).toBe("completed");
     expect(result.report?.findings).toEqual([]);
     expect(result.report?.summary).toBe(NO_FINDINGS_SUMMARY);
+  });
+
+  describe("companion PR resolution", () => {
+    type Pull = {
+      number: number;
+      title: string;
+      state: string;
+      mergedAt: string | null;
+      updatedAt: string;
+      headRef: string;
+      baseRef: string;
+    };
+    const pr = (p: Partial<Pull>): Pull => ({
+      number: 50,
+      title: "",
+      state: "open",
+      mergedAt: null,
+      updatedAt: "2026-12-20T00:00:00Z",
+      headRef: "feature/x",
+      baseRef: "develop",
+      ...p,
+    });
+
+    /** Pushes `branch` (from develop) to the fixture's bare origin and fetches it. */
+    async function pushBranch(repoPath: string, branch: string) {
+      const { execa } = await import("execa");
+      await execa("git", ["push", "origin", `develop:refs/heads/${branch}`], {
+        cwd: repoPath,
+      });
+      await execa("git", ["fetch", "origin"], { cwd: repoPath });
+    }
+
+    function depsWith(
+      config: AppConfig,
+      runClaude: ReturnType<typeof fakeRunClaude>,
+      prBranches: { headRef: string; targetBranch?: string; title?: string },
+      pulls?: Pull[] | Error,
+    ): ReviewDeps {
+      const deps = baseDeps(config, "claude", prBranches.headRef);
+      deps.getPrBranches = async () => ({
+        primaryBranch: prBranches.headRef,
+        targetBranch: prBranches.targetBranch ?? "develop",
+        headRef: prBranches.headRef,
+        title: prBranches.title,
+      });
+      deps.runClaude = runClaude as unknown as ReviewDeps["runClaude"];
+      if (pulls !== undefined) {
+        deps.listCompanionPulls = vi.fn(async () => {
+          if (pulls instanceof Error) throw pulls;
+          return pulls;
+        });
+      }
+      return deps;
+    }
+
+    it("uses an open companion PR head branch", async () => {
+      const { fe, config } = await setupPair();
+      await pushBranch(fe.repoPath, "fe-holidays-ui");
+      const runClaude = fakeRunClaude("success-no-findings.json");
+      const deps = depsWith(
+        config,
+        runClaude,
+        { headRef: "feature/ABC-123" },
+        [pr({ title: "[ABC-123] holidays UI", headRef: "fe-holidays-ui" })],
+      );
+      const result = await runReview(
+        { prUrl: "https://github.com/acme/backend/pull/41", reviewId: "rev-open-pr" },
+        deps,
+      );
+      expect(result.status).toBe("completed");
+      expect(deps.listCompanionPulls).toHaveBeenCalledWith("acme/frontend");
+      expect(result.metadata?.companions).toEqual([
+        expect.objectContaining({
+          repoId: "fe",
+          branch: "origin/fe-holidays-ui",
+          usedFallback: false,
+          reason: "companion_pr_open",
+        }),
+      ]);
+    });
+
+    it("uses a merged companion PR base branch when no ticket branch exists", async () => {
+      const { fe, config } = await setupPair();
+      await pushBranch(fe.repoPath, "feature/fleet/version/0.14.0");
+      const { execa } = await import("execa");
+      // Remove the ticket branch from origin so runReview's fetch prunes it.
+      await execa("git", ["push", "origin", "--delete", "feature/ABC-123"], {
+        cwd: fe.repoPath,
+      });
+      const runClaude = fakeRunClaude("success-no-findings.json");
+      const result = await runReview(
+        { prUrl: "https://github.com/acme/backend/pull/42", reviewId: "rev-merged-pr" },
+        depsWith(config, runClaude, { headRef: "feature/ABC-123" }, [
+          pr({
+            title: "ABC-123 ui",
+            state: "closed",
+            mergedAt: "2026-12-21T00:00:00Z",
+            headRef: "deleted-fe-branch",
+            baseRef: "feature/fleet/version/0.14.0",
+          }),
+        ]),
+      );
+      expect(result.status).toBe("completed");
+      expect(result.metadata?.companions[0]).toMatchObject({
+        branch: "origin/feature/fleet/version/0.14.0",
+        reason: "companion_pr_merged_base",
+      });
+    });
+
+    it("falls back to git branch resolution when the companion PR lookup fails", async () => {
+      const { config } = await setupPair();
+      const runClaude = fakeRunClaude("success-no-findings.json");
+      const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+      const result = await runReview(
+        { prUrl: "https://github.com/acme/backend/pull/43", reviewId: "rev-pr-fail" },
+        {
+          ...depsWith(
+            config,
+            runClaude,
+            { headRef: "feature/ABC-123" },
+            new Error("GitHub companion pull request list failed with status 403"),
+          ),
+          logger,
+        },
+      );
+      expect(result.status).toBe("completed");
+      expect(result.metadata?.companions[0]).toMatchObject({
+        branch: "origin/feature/ABC-123",
+        reason: "ticket_match",
+      });
+      expect(logger.warn).toHaveBeenCalledWith(
+        "companion PR lookup failed; falling back to git branch resolution",
+        expect.objectContaining({ repoId: "fe" }),
+      );
+    });
+
+    it("does not query companion PRs when no ticket id is found", async () => {
+      const { config } = await setupPair();
+      const runClaude = fakeRunClaude("success-no-findings.json");
+      const deps = depsWith(config, runClaude, { headRef: "chore/cleanup", title: "chore" }, []);
+      const result = await runReview(
+        { prUrl: "https://github.com/acme/backend/pull/44", reviewId: "rev-no-ticket-q" },
+        deps,
+      );
+      expect(result.status).toBe("completed");
+      expect(deps.listCompanionPulls).not.toHaveBeenCalled();
+      expect(result.metadata?.ticketId).toBeNull();
+    });
+
+    it("uses the same base branch, then the companion default base branch", async () => {
+      const { be, fe, config } = await setupPair();
+      // The primary needs its target branch to compute the focused diff.
+      await pushBranch(be.repoPath, "feature/fleet/version/0.14.0");
+      await pushBranch(fe.repoPath, "feature/fleet/version/0.14.0");
+      await pushBranch(fe.repoPath, "version/0.14.0");
+      const runClaude = fakeRunClaude("success-no-findings.json");
+      const same = await runReview(
+        { prUrl: "https://github.com/acme/backend/pull/45", reviewId: "rev-same-base" },
+        depsWith(
+          config,
+          runClaude,
+          {
+            headRef: "chore/cleanup",
+            targetBranch: "feature/fleet/version/0.14.0",
+          },
+          [],
+        ),
+      );
+      expect(same.status).toBe("completed");
+      expect(same.metadata?.companions[0]).toMatchObject({
+        branch: "origin/feature/fleet/version/0.14.0",
+        usedFallback: true,
+        reason: "same_base_branch",
+      });
+
+      await pushBranch(be.repoPath, "feature/other");
+      // Drop the companion's ticket branch so no ticket-specific match exists.
+      const { execa } = await import("execa");
+      await execa("git", ["push", "origin", "--delete", "feature/ABC-123"], {
+        cwd: fe.repoPath,
+      });
+
+      const feConfig: AppConfig = {
+        ...config,
+        companionFallbackBranch: "origin/develop",
+        repos: config.repos.map((r) =>
+          r.id === "fe" ? { ...r, defaultBaseBranch: "version/0.14.0" } : r,
+        ),
+      };
+      const dflt = await runReview(
+        { prUrl: "https://github.com/acme/backend/pull/46", reviewId: "rev-default-base" },
+        depsWith(
+          feConfig,
+          runClaude,
+          { headRef: "feature/ABC-123", targetBranch: "feature/other" },
+          [],
+        ),
+      );
+      expect(dflt.status).toBe("completed");
+      expect(dflt.metadata?.companions[0]).toMatchObject({
+        branch: "origin/version/0.14.0",
+        usedFallback: true,
+        reason: "no_ticket_branch",
+      });
+    });
+
+    it("tells the review prompt when no ticket id was found", async () => {
+      const { config } = await setupPair();
+      const runClaude = fakeRunClaude("success-no-findings.json");
+      const result = await runReview(
+        { prUrl: "https://github.com/acme/backend/pull/47", reviewId: "rev-prompt-noticket" },
+        depsWith(config, runClaude, { headRef: "chore/cleanup", title: "chore: cleanup" }),
+      );
+      expect(result.status).toBe("completed");
+      const prompt = runClaude.mock.calls[0]![0].prompt;
+      expect(prompt).toContain("Ticket: none (no ticket id found in PR title or branch)");
+      expect(prompt).toContain("reason=same_base_branch");
+    });
+
+    it("takes the ticket from the title even when the branch names another", async () => {
+      const { fe, config } = await setupPair();
+      await pushBranch(fe.repoPath, "feature/XYZ-777-ui");
+      const runClaude = fakeRunClaude("success-no-findings.json");
+      const result = await runReview(
+        { prUrl: "https://github.com/acme/backend/pull/48", reviewId: "rev-title-wins" },
+        depsWith(
+          config,
+          runClaude,
+          { headRef: "feature/ABC-123", title: "[XYZ-777] paired change" },
+          [],
+        ),
+      );
+      expect(result.status).toBe("completed");
+      expect(result.metadata?.ticketId).toBe("XYZ-777");
+      expect(result.metadata?.companions[0]).toMatchObject({
+        branch: "origin/feature/XYZ-777-ui",
+        reason: "ticket_match",
+      });
+    });
   });
 });

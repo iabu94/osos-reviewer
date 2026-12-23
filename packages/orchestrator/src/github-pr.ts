@@ -1,3 +1,4 @@
+import type { CompanionPull } from "@osos-reviewer/git-manager";
 import type { PrBranches } from "./review.js";
 import { parsePrUrl } from "./review.js";
 
@@ -91,5 +92,81 @@ export async function resolvePrBranchesViaGithub(
     primaryBranch: details.headRef,
     targetBranch: details.baseRef,
     headRef: details.headRef,
+    title: details.title,
   };
+}
+
+export const COMPANION_PULLS_CACHE_TTL_MS = 60_000;
+
+type PullCacheEntry = { fetchedAt: number; pulls: CompanionPull[] };
+const companionPullsCache = new Map<string, PullCacheEntry>();
+
+/** Clears the in-memory companion PR list cache (tests). */
+export function clearCompanionPullsCache(): void {
+  companionPullsCache.clear();
+}
+
+/**
+ * Recent pull requests of `githubRepo` (`owner/repo`), newest updated first,
+ * via `GET /repos/{owner}/{repo}/pulls?state=all&sort=updated&direction=desc`.
+ * Results are cached in memory per repo for `ttlMs` (default 60s). Throws on
+ * HTTP or network failure; callers fall back to git-branch resolution.
+ */
+export async function listCompanionPulls(
+  githubRepo: string,
+  opts: {
+    token?: string;
+    fetchImpl?: typeof fetch;
+    ttlMs?: number;
+    now?: () => number;
+  } = {},
+): Promise<CompanionPull[]> {
+  const now = opts.now ?? Date.now;
+  const ttlMs = opts.ttlMs ?? COMPANION_PULLS_CACHE_TTL_MS;
+  const key = githubRepo.toLowerCase();
+  const cached = companionPullsCache.get(key);
+  if (cached && now() - cached.fetchedAt < ttlMs) {
+    return cached.pulls;
+  }
+
+  const [owner, repo] = githubRepo.split("/");
+  if (!owner || !repo) {
+    throw new Error(`Invalid githubRepo "${githubRepo}"; expected owner/repo`);
+  }
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const res = await fetchImpl(
+    `https://api.github.com/repos/${owner}/${repo}/pulls?state=all&sort=updated&direction=desc&per_page=100`,
+    {
+      headers: opts.token
+        ? githubHeaders(opts.token)
+        : { Accept: "application/vnd.github+json" },
+    },
+  );
+  if (!res.ok) {
+    throw new Error(
+      `GitHub companion pull request list failed with status ${res.status}`,
+    );
+  }
+  const json = (await res.json()) as Array<{
+    number: number;
+    title?: string | null;
+    state?: string;
+    merged_at?: string | null;
+    updated_at?: string;
+    head?: { ref?: string };
+    base?: { ref?: string };
+  }>;
+  const pulls: CompanionPull[] = json
+    .filter((p) => p.head?.ref && p.base?.ref)
+    .map((p) => ({
+      number: p.number,
+      title: typeof p.title === "string" ? p.title : "",
+      state: p.state ?? "",
+      mergedAt: p.merged_at ?? null,
+      updatedAt: p.updated_at ?? "",
+      headRef: p.head!.ref!,
+      baseRef: p.base!.ref!,
+    }));
+  companionPullsCache.set(key, { fetchedAt: now(), pulls });
+  return pulls;
 }
