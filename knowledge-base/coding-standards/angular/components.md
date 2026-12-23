@@ -2,7 +2,7 @@
 
 ## Change detection
 
-Prefer OnPush change detection for application components. Keep component inputs immutable so change detection remains predictable.
+Default (Eager) change detection is accepted for application components when it matches the surrounding module's convention; do not flag a missing `ChangeDetectionStrategy.OnPush` unless it causes a concrete performance or change-detection bug. OnPush remains welcome for new components. Keep component inputs immutable so change detection remains predictable.
 
 ## Responsibilities
 

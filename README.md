@@ -116,6 +116,7 @@ curl -s http://localhost:11434/v1/embeddings \
 | `TEAMS_WEBHOOK_PORT` | `3080` |
 | `GITHUB_TOKEN` | resolves PR head/base via GitHub API (required for Teams path) |
 | `GITHUB_WEBHOOK_SECRET` | secret of the GitHub repository webhook for `POST /github-hook`; when unset the endpoint returns `401` for every request |
+| `GITHUB_REVIEW_MIN_ACTIONABLE_SEVERITY` | `medium` — minimum finding severity (`info`, `low`, `medium`, `high`, `critical`) that is posted inline and marks a PR `orp-review:pending`; set `low` to restore posting every finding |
 | `MAX_CONCURRENT_REVIEWS` | `2` |
 | `REVIEW_RETRY_MAX` | `2` |
 | `NGROK_AUTHTOKEN` | required only for `docker compose --profile tunnel` |
@@ -295,10 +296,12 @@ GitHub can trigger reviews directly by sending repository webhooks to `POST /git
 When `GITHUB_TOKEN` is set and `GITHUB_REVIEW_DELIVERY` is not `false`, the Teams worker also posts a GitHub **`COMMENT`** pull-request review to the trigger PR (never `APPROVE` / `REQUEST_CHANGES`). Delivery order is GitHub then Teams.
 
 - **Summary body** includes the review summary (or exact `NO_FINDINGS_SUMMARY` / failure code) plus an HTML marker `<!-- review-orchestrator:reviewId=… -->` used for idempotent skip on retries.
-- **Inline comments** (max 20) only for findings whose path is on the PR files list, with a positive `lineStart`, and whose `repo` matches the trigger PR (`owner/repo` or bare `repo`) or is omitted. Cross-repo / missing-line findings stay in the review body only.
+- **Actionable findings** are findings whose severity is at or above `GITHUB_REVIEW_MIN_ACTIONABLE_SEVERITY` (default `medium`). Findings below it (`low`/`info` by default) are minor notes.
+- **Inline comments** (max 20) only for actionable findings whose path is on the PR files list, with a positive `lineStart`, and whose `repo` matches the trigger PR (`owner/repo` or bare `repo`) or is omitted. Cross-repo / missing-line findings stay in the review body only.
+- When a review is posted, minor notes are kept out of inline comments and listed in a collapsed `<details>` **Minor notes** section of the review body.
 - **Labels** use a two-state `orp-review:*` workflow (all via the GitHub REST labels API):
-  - Review `completed` **with findings** → one `COMMENT` review (summary + inline comments) is posted, `orp-review:pending` is added and `orp-review:completed` is removed if present.
-  - Review `completed` **with no findings** → **no** GitHub review is posted; `orp-review:completed` is added and `orp-review:pending` is removed if present.
+  - Review `completed` **with at least one actionable finding** → one `COMMENT` review (summary + inline comments for actionable findings) is posted, `orp-review:pending` is added and `orp-review:completed` is removed if present.
+  - Review `completed` **with no actionable findings** (no findings, or only minor notes such as `low`/`info`) → **no** GitHub review is posted; `orp-review:completed` is added and `orp-review:pending` is removed if present.
   - Review `failed` → the failure `COMMENT` review is posted as before and **no** `orp-review:*` label is applied.
   - Idempotent skip retries (review already posted for this `reviewId`) apply the same label state. Removing a label that is not on the PR (`404`) is ignored.
   - The labels replace the former `ai-review:completed` label.

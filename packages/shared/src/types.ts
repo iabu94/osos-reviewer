@@ -82,6 +82,11 @@ export interface AppConfig {
   githubWebhookSecret?: string;
   /** When true, Teams worker posts a COMMENT review to the trigger GitHub PR. */
   githubReviewDelivery: boolean;
+  /**
+   * Minimum finding severity that counts as actionable for GitHub review delivery
+   * (inline comments and orp-review:pending). Default "medium".
+   */
+  githubReviewMinActionableSeverity?: FindingSeverity;
   maxConcurrentReviews: number;
   reviewRetryMax: number;
   largeReview: LargeReviewConfig;
@@ -133,6 +138,15 @@ export type FindingSeverity =
   | "medium"
   | "low"
   | "info";
+
+/** Severities ordered from least to most severe. */
+export const FINDING_SEVERITY_ORDER: readonly FindingSeverity[] = [
+  "info",
+  "low",
+  "medium",
+  "high",
+  "critical",
+];
 
 export type FindingConfidence = "confirmed" | "potential";
 

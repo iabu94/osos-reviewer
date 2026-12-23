@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { ConfigError } from "./errors.js";
-import type { AppConfig, RepoConfig } from "./types.js";
+import { FINDING_SEVERITY_ORDER, type AppConfig, type FindingSeverity, type RepoConfig } from "./types.js";
 
 const DEFAULT_TICKET_PATTERN = "[A-Z]+-\\d+";
 const DEFAULT_FALLBACK = "origin/develop";
@@ -13,6 +13,20 @@ const DEFAULT_EMBEDDING_MODEL = "text-embedding-3-small";
 const DEFAULT_TEAMS_WEBHOOK_PORT = 3080;
 const DEFAULT_MAX_CONCURRENT_REVIEWS = 2;
 const DEFAULT_REVIEW_RETRY_MAX = 2;
+const DEFAULT_MIN_ACTIONABLE_SEVERITY: FindingSeverity = "medium";
+
+function minActionableSeverity(env: NodeJS.ProcessEnv): FindingSeverity {
+  const raw = env.GITHUB_REVIEW_MIN_ACTIONABLE_SEVERITY?.trim().toLowerCase();
+  if (!raw) {
+    return DEFAULT_MIN_ACTIONABLE_SEVERITY;
+  }
+  if (!(FINDING_SEVERITY_ORDER as readonly string[]).includes(raw)) {
+    throw new ConfigError(
+      `GITHUB_REVIEW_MIN_ACTIONABLE_SEVERITY must be one of ${FINDING_SEVERITY_ORDER.join(", ")}`,
+    );
+  }
+  return raw as FindingSeverity;
+}
 
 function positiveInt(
   env: NodeJS.ProcessEnv,
@@ -156,6 +170,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
     githubWebhookSecret: env.GITHUB_WEBHOOK_SECRET || undefined,
     githubReviewDelivery:
       Boolean(env.GITHUB_TOKEN) && env.GITHUB_REVIEW_DELIVERY !== "false",
+    githubReviewMinActionableSeverity: minActionableSeverity(env),
     maxConcurrentReviews,
     reviewRetryMax,
     largeReview: {
