@@ -237,3 +237,171 @@ describe("stacked PR scoping in runReview", () => {
     expect(calls.find((c) => c.repoId === "fe")?.baseSha).toBeUndefined();
   });
 });
+
+describe("stacked PR that merged a newer base branch (ososerp-web #7506 stacked on #7483)", () => {
+  /**
+   * develop -> develop2; parent feature/parent adds header.txt lines;
+   * child feature/child merges develop2, adds lines.txt and one line to header.txt.
+   */
+  async function setupMergedBase() {
+    const be = await createFixtureRepo();
+    const fe = await createFixtureRepo();
+    cleanups.push(be.cleanup, fe.cleanup);
+    const worktreeRoot = await mkdtemp(join(tmpdir(), "orch-stacked-merge-"));
+    cleanups.push(() => rm(worktreeRoot, { recursive: true, force: true }));
+    const r = be.repoPath;
+    const w = (file: string, content: string) =>
+      execa("bash", ["-c", "cat > " + file + " <<'EOF'\n" + content + "EOF"], { cwd: r });
+
+    await w("header.txt", "h1\nh2\nh3\nh4\nh5\nh6\nh7\nh8\n");
+    await git(r, ["add", "."]);
+    await git(r, ["commit", "-m", "seed"]);
+    await git(r, ["push", "origin", "develop"]);
+
+    await git(r, ["checkout", "-b", "feature/parent", "develop"]);
+    await w("header.txt", "h1\nPARENTEDIT\nh2\nh3\nh4\nh5\nh6\nh7\nh8\n");
+    await git(r, ["add", "."]);
+    await git(r, ["commit", "-m", "parent header"]);
+    const parentSha = await git(r, ["rev-parse", "HEAD"]);
+
+    await git(r, ["checkout", "develop"]);
+    await w("baseadv.txt", "base advanced\n");
+    await git(r, ["add", "."]);
+    await git(r, ["commit", "-m", "base advanced"]);
+    await git(r, ["push", "origin", "develop"]);
+
+    await git(r, ["checkout", "-b", "feature/child", parentSha]);
+    await git(r, ["merge", "--no-edit", "origin/develop"]);
+    await w("lines.txt", "child lines\n");
+    await git(r, ["add", "."]);
+    await git(r, ["commit", "-m", "child lines"]);
+    await w("header.txt", "h1\nPARENTEDIT\nh2\nh3\nh4\nh5\nh6\nCHILDLOCK\nh7\nh8\n");
+    await git(r, ["add", "."]);
+    await git(r, ["commit", "-m", "child lock"]);
+    const childSha = await git(r, ["rev-parse", "HEAD"]);
+    await git(r, ["push", "origin", "feature/parent", "feature/child"]);
+    await git(r, ["checkout", "develop"]);
+    await git(r, ["fetch", "origin"]);
+
+    const config = loadConfig({
+      DATABASE_URL: "postgres://review:review@localhost:5433/review",
+      WORKTREE_ROOT: worktreeRoot,
+      EMBEDDING_PROVIDER: "fake",
+      REPOS_JSON: JSON.stringify([
+        { id: "be", role: "backend", localPath: r, defaultBaseBranch: "develop", githubRepo: "acme/backend" },
+        { id: "fe", role: "frontend", localPath: fe.repoPath, defaultBaseBranch: "develop", githubRepo: "acme/frontend" },
+      ]),
+    });
+    return { config, parentSha, childSha };
+  }
+
+  function claudeWithFindings(findings: unknown[]) {
+    return vi.fn(async (_opts: { prompt: string }) => ({
+      exitCode: 0,
+      stdout: JSON.stringify({
+        type: "result",
+        subtype: "success",
+        structured_output: { summary: "looks fine", findings },
+      }),
+      stderr: "",
+      timedOut: false,
+    }));
+  }
+
+  const f = (filePath: string, lineStart: number, title: string) => ({
+    category: "integration",
+    severity: "medium",
+    confidence: "confirmed",
+    title,
+    description: "d",
+    evidence: "e",
+    filePath,
+    lineStart,
+  });
+
+  it("detects the parent and reviews only the child's own changes", async () => {
+    const { config, parentSha, childSha } = await setupMergedBase();
+    const runClaude = claudeSpy();
+    const d = deps(config, runClaude, [
+      openPull(7483, "feature/parent", parentSha),
+      openPull(7506, "feature/child", childSha),
+    ]);
+    const result = await runReview(
+      { prUrl: "https://github.com/acme/backend/pull/7506", reviewId: "rev-merged-base" },
+      d,
+    );
+    expect(result.status).toBe("completed");
+    expect(result.metadata?.stackedParent?.parentPrNumber).toBe(7483);
+    const prompt = runClaude.mock.calls[0]![0].prompt;
+    expect(prompt).toContain("lines.txt");
+    expect(prompt).toContain("CHILDLOCK");
+    expect(prompt).not.toContain("PARENTEDIT");
+    expect(prompt).not.toContain("baseadv.txt");
+  });
+
+  it("drops findings anchored on parent-PR lines outside the scoped diff", async () => {
+    const { config, parentSha, childSha } = await setupMergedBase();
+    const runClaude = claudeWithFindings([
+      f("header.txt", 2, "parent header issue"),
+      f("header.txt", 7, "child lock issue"),
+      f("lines.txt", 1, "child lines issue"),
+    ]);
+    const d = deps(config, runClaude as unknown as ReturnType<typeof claudeSpy>, [
+      openPull(7483, "feature/parent", parentSha),
+    ]);
+    const result = await runReview(
+      { prUrl: "https://github.com/acme/backend/pull/7506", reviewId: "rev-merged-base-filter" },
+      d,
+    );
+    expect(result.status).toBe("completed");
+    expect(result.report?.findings.map((x) => x.title)).toEqual(["child lock issue", "child lines issue"]);
+    expect(result.report?.summary).toContain("Stacked PR scoping removed 1 finding(s)");
+  });
+
+  it("passes the synthetic parent + merged base revision to PR delta indexing", async () => {
+    const { config, parentSha, childSha } = await setupMergedBase();
+    const runClaude = claudeSpy();
+    const d = deps(config, runClaude, [openPull(7483, "feature/parent", parentSha)]);
+    const pool = { end: vi.fn(async () => undefined) };
+    const indexPrDelta = vi.fn(async () => ({
+      filesConsidered: 1,
+      filesParsed: 1,
+      filesDeleted: 0,
+      symbolsUpserted: 1,
+      filesFailed: 0,
+    }));
+    Object.assign(d, {
+      requireDb: true,
+      indexPrDelta,
+      cleanupPrIndex: vi.fn(async () => ({ symbolsDeleted: 0 })),
+      dbPoolFactory: () => pool,
+      dbHealth: async () => ({ ok: true as const, vector: true }),
+    });
+    const result = await runReview(
+      { prUrl: "https://github.com/acme/backend/pull/7506", reviewId: "rev-merged-base-index" },
+      d,
+    );
+    expect(result.status).toBe("completed");
+    const be = indexPrDelta.mock.calls.map((c) => c[0] as Record<string, unknown>).find((c) => c.repoId === "be");
+    expect(be?.baseSha).toBeUndefined();
+    expect(typeof be?.baseRev).toBe("string");
+    expect(be?.baseRev).not.toBe(parentSha);
+  });
+
+  it("still reviews the full diff when STACKED_PR_SCOPING=false", async () => {
+    const { config, parentSha, childSha } = await setupMergedBase();
+    const runClaude = claudeSpy();
+    const d = deps(
+      { ...config, stackedPrScoping: false },
+      runClaude,
+      [openPull(7483, "feature/parent", parentSha), openPull(7506, "feature/child", childSha)],
+    );
+    const result = await runReview(
+      { prUrl: "https://github.com/acme/backend/pull/7506", reviewId: "rev-merged-base-off" },
+      d,
+    );
+    expect(result.status).toBe("completed");
+    expect(result.metadata?.stackedParent).toBeUndefined();
+    expect(runClaude.mock.calls[0]![0].prompt).toContain("PARENTEDIT");
+  });
+});

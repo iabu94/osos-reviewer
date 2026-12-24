@@ -3,7 +3,7 @@ import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execa } from "execa";
-import { findStackParent, type OpenPull } from "../src/stacked.js";
+import { findStackParent, resolveStackedDiffBase, type OpenPull } from "../src/stacked.js";
 import { focusedDiff, listChangedFiles } from "../src/diff.js";
 
 type Repo = {
@@ -319,5 +319,210 @@ describe("findStackParent", () => {
         pulls: [],
       }),
     ).rejects.toThrow();
+  });
+});
+
+describe("stacked parent after the child merged a newer base branch (ososerp-web #7506 on #7483)", () => {
+  /**
+   * sprint: base -> base2 (base advanced)
+   * parent PR: branched from base, adds header.txt
+   * child PR: from parent head, merges base2, then adds lines.txt and edits one header line.
+   */
+  async function scenario(opts: { conflict?: boolean } = {}) {
+    const repo = await createRepo();
+    await writeFile(join(repo.work, "header.txt"), "h1\nh2\nh3\nh4\nh5\nh6\nh7\nh8\n");
+    await writeFile(join(repo.work, "shared.txt"), "s1\ns2\ns3\n");
+    await git(repo.work, ["add", "."]);
+    await git(repo.work, ["commit", "-m", "seed"]);
+    await git(repo.work, ["push", "origin", "sprint"]);
+
+    await git(repo.work, ["checkout", "-b", "feat/parent"]);
+    await writeFile(join(repo.work, "header.txt"), "h1\nPARENT\nh2\nh3\nh4\nh5\nh6\nh7\nh8\n");
+    if (opts.conflict) {
+      await writeFile(join(repo.work, "shared.txt"), "s1\nparent-change\ns3\n");
+    }
+    await git(repo.work, ["add", "."]);
+    await git(repo.work, ["commit", "-m", "parent header"]);
+    const parent = await repo.sha("HEAD");
+    await git(repo.work, ["push", "origin", "feat/parent"]);
+
+    await git(repo.work, ["checkout", "sprint"]);
+    if (opts.conflict) {
+      await writeFile(join(repo.work, "shared.txt"), "s1\nbase-change\ns3\n");
+    }
+    await repo.commit("base2.txt", "base2\n", "base advanced");
+    await git(repo.work, ["push", "origin", "sprint"]);
+    const baseTip = await repo.sha("origin/sprint");
+
+    await git(repo.work, ["checkout", "-b", "feat/child", parent]);
+    const merge = await execa("git", ["merge", "--no-edit", "origin/sprint"], { cwd: repo.work, reject: false });
+    if (opts.conflict) {
+      expect(merge.exitCode).not.toBe(0);
+      await writeFile(join(repo.work, "shared.txt"), "s1\nresolved-by-child\ns3\n");
+      await git(repo.work, ["add", "."]);
+      await git(repo.work, ["commit", "--no-edit"]);
+    } else {
+      expect(merge.exitCode).toBe(0);
+    }
+    await repo.commit("lines.txt", "lines\n", "child lines");
+    await writeFile(join(repo.work, "header.txt"), "h1\nPARENT\nh2\nh3\nh4\nh5\nh6\nchild-lock\nh7\nh8\n");
+    await git(repo.work, ["add", "."]);
+    await git(repo.work, ["commit", "-m", "child lock trigger"]);
+    const head = await repo.sha("HEAD");
+    await git(repo.work, ["push", "origin", "feat/child"]);
+    await checkout(repo, head);
+    return { repo, parent, head, baseTip };
+  }
+
+  it("detects the parent even though merge-base(base, head) is newer than the parent head", async () => {
+    const { repo, parent, head, baseTip } = await scenario();
+    // Precondition of the production bug: the merge base is the advanced base tip, not contained in the parent.
+    expect(await git(repo.work, ["merge-base", "origin/sprint", head])).toBe(baseTip);
+    const anc = await execa("git", ["merge-base", "--is-ancestor", baseTip, parent], { cwd: repo.work, reject: false });
+    expect(anc.exitCode).not.toBe(0);
+
+    const found = await findStackParent({
+      worktreePath: repo.work,
+      baseBranch: "sprint",
+      headSha: head,
+      currentPrNumber: 7506,
+      pulls: [pull(7483, "feat/parent", parent), pull(7506, "feat/child", head)],
+    });
+    expect(found?.parentPrNumber).toBe(7483);
+    expect(found?.parentHeadSha).toBe(parent);
+  });
+
+  it("scopes the diff to the child's own changes, excluding parent and merged base-branch changes", async () => {
+    const { repo, parent, head } = await scenario();
+    const base = await resolveStackedDiffBase({
+      worktreePath: repo.work,
+      baseBranch: "sprint",
+      headSha: head,
+      parentHeadSha: parent,
+    });
+    expect(base.excludesBaseMerge).toBe(true);
+
+    // The plain parent..HEAD diff leaks the merged base-branch file.
+    const parentOnly = await focusedDiff({ worktreePath: repo.work, targetBranch: "sprint", baseSha: parent });
+    expect(parentOnly).toContain("base2.txt");
+
+    const scoped = await focusedDiff({ worktreePath: repo.work, targetBranch: "sprint", baseRev: base.rev });
+    expect(scoped).toContain("lines.txt");
+    expect(scoped).toContain("child-lock");
+    expect(scoped).not.toContain("base2.txt");
+    expect(scoped).not.toContain("+PARENT");
+    expect(
+      await listChangedFiles({ worktreePath: repo.work, targetBranch: "sprint", baseRev: base.rev }),
+    ).toEqual({ addedOrModified: ["header.txt", "lines.txt"], deleted: [] });
+
+    // GitHub's own PR diff (base...head) still shows the parent changes.
+    const full = await focusedDiff({ worktreePath: repo.work, targetBranch: "sprint" });
+    expect(full).toContain("+PARENT");
+  });
+
+  it("keeps the parent head as diff base when the child did not merge a newer base", async () => {
+    const repo = await createRepo();
+    await git(repo.work, ["checkout", "-b", "p"]);
+    const p = await repo.commit("p.txt", "p\n", "p");
+    await git(repo.work, ["checkout", "-b", "c"]);
+    const head = await repo.commit("c.txt", "c\n", "c");
+    await git(repo.work, ["checkout", "sprint"]);
+    await repo.commit("later.txt", "later\n", "base advanced, not merged into child");
+    await git(repo.work, ["push", "origin", "sprint"]);
+    await git(repo.work, ["fetch", "origin"]);
+    await checkout(repo, head);
+    const base = await resolveStackedDiffBase({
+      worktreePath: repo.work,
+      baseBranch: "sprint",
+      headSha: head,
+      parentHeadSha: p,
+    });
+    expect(base).toEqual({ rev: p, excludesBaseMerge: false });
+  });
+
+  it("falls back to the parent head when parent and merged base conflict", async () => {
+    const { repo, parent, head } = await scenario({ conflict: true });
+    const found = await findStackParent({
+      worktreePath: repo.work,
+      baseBranch: "sprint",
+      headSha: head,
+      currentPrNumber: 2,
+      pulls: [pull(1, "feat/parent", parent)],
+    });
+    expect(found?.parentPrNumber).toBe(1);
+    const base = await resolveStackedDiffBase({
+      worktreePath: repo.work,
+      baseBranch: "sprint",
+      headSha: head,
+      parentHeadSha: parent,
+    });
+    expect(base.rev).toBe(parent);
+    expect(base.excludesBaseMerge).toBe(false);
+    expect(base.fallbackReason).toMatch(/conflict/);
+  });
+
+  it("still ignores an open PR whose head is already contained in the base branch", async () => {
+    const repo = await createRepo();
+    await git(repo.work, ["checkout", "-b", "old"]);
+    const old = await repo.commit("old.txt", "old\n", "old");
+    await git(repo.work, ["checkout", "sprint"]);
+    await git(repo.work, ["merge", "--no-ff", "--no-edit", "old"]);
+    await git(repo.work, ["push", "origin", "sprint"]);
+    await git(repo.work, ["checkout", "-b", "feat/a"]);
+    const head = await repo.commit("a.txt", "a\n", "a");
+    await checkout(repo, head);
+    const found = await findStackParent({
+      worktreePath: repo.work,
+      baseBranch: "sprint",
+      headSha: head,
+      currentPrNumber: 5,
+      pulls: [pull(4, "old", old)],
+    });
+    expect(found).toBeNull();
+  });
+
+  it("still ignores a merged parent whose commits reached the base while the child merged the base", async () => {
+    const repo = await createRepo();
+    await git(repo.work, ["checkout", "-b", "feat/parent"]);
+    const parent = await repo.commit("p.txt", "p\n", "p");
+    await git(repo.work, ["checkout", "sprint"]);
+    await git(repo.work, ["merge", "--no-ff", "--no-edit", "feat/parent"]);
+    await git(repo.work, ["push", "origin", "sprint"]);
+    await git(repo.work, ["checkout", "-b", "feat/child", parent]);
+    await git(repo.work, ["merge", "--no-edit", "origin/sprint"]);
+    const head = await repo.commit("c.txt", "c\n", "c");
+    await checkout(repo, head);
+    const found = await findStackParent({
+      worktreePath: repo.work,
+      baseBranch: "sprint",
+      headSha: head,
+      currentPrNumber: 2,
+      // Even if the parent PR is (still) reported open, its head is in the base.
+      pulls: [pull(1, "feat/parent", parent)],
+    });
+    expect(found).toBeNull();
+  });
+
+  it("picks the closest parent in a multi-level stack where the child merged a newer base", async () => {
+    const repo = await createRepo();
+    await git(repo.work, ["checkout", "-b", "s1"]);
+    const s1 = await repo.commit("s1.txt", "1\n", "s1");
+    await git(repo.work, ["checkout", "-b", "s2"]);
+    const s2 = await repo.commit("s2.txt", "2\n", "s2");
+    await git(repo.work, ["checkout", "sprint"]);
+    await repo.commit("base2.txt", "b\n", "base advanced");
+    await git(repo.work, ["push", "origin", "sprint"]);
+    await git(repo.work, ["checkout", "-b", "s3", s2]);
+    await git(repo.work, ["merge", "--no-edit", "origin/sprint"]);
+    const head = await repo.commit("s3.txt", "3\n", "s3");
+    await checkout(repo, head);
+    const found = await findStackParent({
+      worktreePath: repo.work,
+      baseBranch: "sprint",
+      headSha: head,
+      currentPrNumber: 3,
+      pulls: [pull(1, "s1", s1), pull(2, "s2", s2)],
+    });
+    expect(found?.parentPrNumber).toBe(2);
   });
 });

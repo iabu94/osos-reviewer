@@ -15,6 +15,7 @@ import {
   createWorktree,
   fetchOrigin,
   findStackParent,
+  resolveStackedDiffBase,
   type OpenPull,
   resolvePrTicketIds,
   type CompanionPull,
@@ -29,6 +30,7 @@ import { runClaudeReview } from "./claude.js";
 import type { ReviewLogger } from "./log.js";
 import { parseClaudeReviewOutput } from "./parse-claude.js";
 import { buildReviewPrompt } from "./prompt.js";
+import { filterFindingsToScope, parseScopedRanges } from "./stacked-scope.js";
 import { formatCoverage } from "./large-review/coverage.js";
 import {
   noReviewableReport,
@@ -142,6 +144,44 @@ export function stackedScopeNote(parent: StackedParentRef): string {
     parent.originalBaseBranch + ". Changes from #" + parent.parentPrNumber + " and earlier stacked PRs " +
     "are reviewed in those PRs and are intentionally out of scope here."
   );
+}
+
+/**
+ * Drops findings that point at primary-repo code outside the stacked PR's own
+ * scoped diff (e.g. parent-PR code in a file the stacked PR only touched
+ * lightly). Fail-open: returns the report unchanged if anything goes wrong.
+ */
+function scopeReportToStackedDiff(
+  report: ReviewReport,
+  scopedDiff: string,
+  primary: RepoConfig,
+  log?: ReviewLogger,
+): ReviewReport {
+  try {
+    const names = new Set(
+      [primary.id, primary.githubRepo, primary.githubRepo?.split("/")[1]].filter(
+        (v): v is string => typeof v === "string" && v.length > 0,
+      ),
+    );
+    const { kept, dropped } = filterFindingsToScope(
+      report.findings,
+      parseScopedRanges(scopedDiff),
+      (repo) => !repo || names.has(repo),
+    );
+    if (dropped.length === 0) {
+      return report;
+    }
+    log?.info("stacked PR: dropped findings outside the scoped diff", {
+      dropped: dropped.length,
+      locations: dropped.map((f) => (f.filePath ?? "?") + ":" + (f.lineStart ?? "-")).join(", "),
+    });
+    const note =
+      "Stacked PR scoping removed " + dropped.length +
+      " finding(s) located outside this PR's own changes (parent PR code).";
+    return { ...report, summary: report.summary + "\n\n" + note, findings: kept };
+  } catch {
+    return report;
+  }
 }
 
 function withStackedNote(
@@ -421,7 +461,36 @@ export async function runReview(
         );
       }
     }
-    const scopedBase = stackedParent ? { baseSha: stackedParent.parentHeadSha } : {};
+    let scopedBase: { baseSha?: string; baseRev?: string } = stackedParent
+      ? { baseSha: stackedParent.parentHeadSha }
+      : {};
+    if (stackedParent) {
+      try {
+        const base = await resolveStackedDiffBase({
+          worktreePath: primaryWt.worktreePath,
+          baseBranch: branches.targetBranch,
+          headSha: primaryWt.headSha,
+          parentHeadSha: stackedParent.parentHeadSha,
+        });
+        if (base.excludesBaseMerge) {
+          scopedBase = { baseRev: base.rev };
+          deps.logger?.info(
+            "stacked PR merged a newer base branch; excluding base-branch changes from the scoped diff",
+            { prNumber: parsed.number, parentPrNumber: stackedParent.parentPrNumber },
+          );
+        } else if (base.fallbackReason) {
+          deps.logger?.warn(
+            "stacked PR base-merge exclusion unavailable; diffing against the parent PR head",
+            { prNumber: parsed.number, reason: base.fallbackReason },
+          );
+        }
+      } catch (err) {
+        deps.logger?.warn(
+          "stacked PR base-merge check failed; diffing against the parent PR head",
+          { err: err instanceof Error ? err.message : String(err) },
+        );
+      }
+    }
 
     log("review stage: compute focused diff");
     const diff = await focusedDiff({
@@ -467,6 +536,7 @@ export async function runReview(
         branchTag: string;
         targetBranch: string;
         baseSha?: string;
+        baseRev?: string;
       }> = [
         {
           repo: primary,
@@ -497,6 +567,7 @@ export async function runReview(
             worktreePath: t.worktreePath,
             targetBranch: t.targetBranch,
             ...(typeof t.baseSha === "string" ? { baseSha: t.baseSha } : {}),
+            ...(typeof t.baseRev === "string" ? { baseRev: t.baseRev } : {}),
             role: t.repo.role,
             embedder,
           });
@@ -559,7 +630,10 @@ export async function runReview(
         reviewId: request.reviewId,
         status: "completed",
         metadata,
-        report: withStackedNote(large.report, stackedParent),
+        report: withStackedNote(
+          stackedParent ? scopeReportToStackedDiff(large.report, diff, primary, deps.logger) : large.report,
+          stackedParent,
+        ),
         diagnostics: large.diagnostics,
       };
     }
@@ -636,7 +710,10 @@ export async function runReview(
       ? { ...claudeOutput.report, summary: `${claudeOutput.report.summary}\n\n${exclusionCoverage}` }
       : claudeOutput.report;
 
-    const scopedReport = withStackedNote(report, stackedParent);
+    const scopedReport = withStackedNote(
+      stackedParent ? scopeReportToStackedDiff(report, diff, primary, deps.logger) : report,
+      stackedParent,
+    );
 
     return {
       reviewId: request.reviewId,
