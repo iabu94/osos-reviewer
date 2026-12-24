@@ -76,6 +76,8 @@ export async function reviewLarge(input: {
   runClaude?: typeof runClaudeReview;
   contextDeps?: Partial<ContextPackDeps>;
   log?: (msg: string) => void;
+  /** Optional rendered Jira story context block added to cluster prompts. */
+  jiraContext?: string;
 }): Promise<LargeReviewResult> {
   const log = input.log ?? (() => {});
   const runClaude = input.runClaude ?? runClaudeReview;
@@ -180,6 +182,7 @@ export async function reviewLarge(input: {
       primaryWorktree: input.primaryWorktree,
       backendRepoIds,
       frontendRepoIds,
+      jiraContext: input.jiraContext,
     });
     try {
       const report = await callClaude(prompt);
@@ -225,6 +228,7 @@ export async function reviewLarge(input: {
     coverage,
     request,
     metadata,
+    jiraContext: input.jiraContext,
     runMerge: (prompt) => {
       log("large-review: merge");
       return callClaude(prompt, { keepSummary: true });

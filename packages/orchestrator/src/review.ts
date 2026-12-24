@@ -29,6 +29,7 @@ import { runClaudeReview } from "./claude.js";
 import type { ReviewLogger } from "./log.js";
 import { parseClaudeReviewOutput } from "./parse-claude.js";
 import { buildReviewPrompt } from "./prompt.js";
+import { loadJiraContextForPr } from "./jira-context.js";
 import { formatCoverage } from "./large-review/coverage.js";
 import {
   noReviewableReport,
@@ -45,6 +46,8 @@ export type PrBranches = {
   headRef: string;
   /** PR title, used first for ticket extraction when present. */
   title?: string;
+  /** PR description, used to find referenced Jira tickets when present. */
+  body?: string;
 };
 
 export type ReviewDeps = {
@@ -72,6 +75,8 @@ export type ReviewDeps = {
   cleanupPrIndex?: typeof cleanupPrIndex;
   dbPoolFactory?: (url: string) => ReturnType<typeof createPool>;
   logger?: ReviewLogger;
+  /** fetch implementation for optional Jira story context lookups (tests). */
+  jiraFetch?: typeof fetch;
 };
 
 export function parsePrUrl(prUrl: string): {
@@ -432,6 +437,31 @@ export async function runReview(
     log("review stage: focused diff ready");
     const triage = triageDiff(diff);
 
+    // Optional Jira story context (fail open: undefined when unconfigured or on any failure).
+    let jiraContext: string | undefined;
+    const jiraCfg = deps.config.jiraContext;
+    if (triage.reviewable.length > 0 && jiraCfg?.enabled) {
+      log("review stage: load Jira story context");
+      jiraContext = await loadJiraContextForPr({
+        config: jiraCfg,
+        title: branches.title,
+        headRef: branches.headRef,
+        body: branches.body,
+        fetchImpl: deps.jiraFetch,
+        logger: deps.logger,
+      });
+    } else if (
+      triage.reviewable.length > 0 &&
+      jiraCfg?.disabledReason === "missing_credentials" &&
+      jiraCfg.requested
+    ) {
+      deps.logger?.warn(
+        "Jira context enabled but JIRA_BASE_URL/JIRA_EMAIL/JIRA_API_TOKEN incomplete; reviewing without Jira context",
+      );
+    } else if (triage.reviewable.length > 0 && jiraCfg?.disabledReason === "invalid_base_url") {
+      deps.logger?.warn("JIRA_BASE_URL is not a valid http(s) URL; reviewing without Jira context");
+    }
+
     const metadata: ReviewMetadata = {
       primaryRepoId: primary.id,
       primaryBranch: branches.primaryBranch,
@@ -537,6 +567,7 @@ export async function runReview(
         claude: claudeOpts,
         runClaude,
         log,
+        jiraContext,
       });
       if (large.coverage) {
         metadata.largeReview = {
@@ -572,6 +603,7 @@ export async function runReview(
       primaryWorktree: primaryWt.worktreePath,
       backendRepoIds: repoIdsByRole(deps.config, "backend"),
       frontendRepoIds: repoIdsByRole(deps.config, "frontend"),
+      jiraContext,
     });
     log("review stage: run Claude review");
     const claude = await runClaude({ ...claudeOpts, prompt });
