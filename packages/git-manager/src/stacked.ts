@@ -54,14 +54,23 @@ async function ensureCommit(cwd: string, sha: string, prNumber: number): Promise
   return hasCommit(cwd, sha);
 }
 
+async function sharesHistoryWithBase(cwd: string, baseMergeBase: string, p: string): Promise<boolean> {
+  const mb = await git(cwd, ["merge-base", baseMergeBase, p]);
+  return mb.ok && mb.stdout.length > 0;
+}
+
 /**
  * Finds the closest open PR stacked below the PR under review.
  *
  * A candidate open PR with head P (same repo, same base branch) is a strict
  * stack parent of `headSha` when:
  *  - P != head and P != merge-base(base, head),
- *  - merge-base(base, head) is an ancestor of P, and
- *  - P is an ancestor of head.
+ *  - P is an ancestor of head,
+ *  - P is not contained in the base branch (P is not an ancestor of base), and
+ *  - P shares history with the base branch (excludes unrelated histories).
+ *
+ * P does not need to contain merge-base(base, head): the stacked PR may have
+ * merged a newer base branch after branching from P.
  * Among parents, the one with the fewest commits to head wins; ties go to the
  * most recently updated PR, then the highest PR number.
  *
@@ -108,7 +117,16 @@ export async function findStackParent(opts: {
       if (!p || p === headSha || p === baseMergeBase) {
         continue;
       }
-      if (!(await isAncestor(cwd, baseMergeBase, p))) {
+      // P must carry commits of its own that are not on the base branch.
+      // Deliberately NOT "merge-base(base, head) is an ancestor of P": when the
+      // stacked PR merged a newer base branch (e.g. ososerp-web #7506 merging
+      // fsc/v14/sprint-17 on top of #7483), that merge base is newer than P and
+      // the real parent would be rejected. Requiring P to be outside the base
+      // still excludes base commits, merged parents, and PRs merged into base.
+      if (await isAncestor(cwd, p, baseRef)) {
+        continue;
+      }
+      if (!(await sharesHistoryWithBase(cwd, baseMergeBase, p))) {
         continue;
       }
       if (!(await isAncestor(cwd, p, headSha))) {
@@ -144,4 +162,70 @@ export async function findStackParent(opts: {
   }
   const { updatedAt: _updatedAt, ...parent } = best;
   return parent;
+}
+
+export type StackedDiffBase = {
+  /** Revision to diff against HEAD: the parent head, or a synthetic merge tree. */
+  rev: string;
+  /**
+   * True when the stacked PR merged base-branch commits that the parent head
+   * does not contain. rev is then the tree of merging the parent head with
+   * merge-base(base, head), so base-branch changes are excluded as well.
+   */
+  excludesBaseMerge: boolean;
+  /** Set when the synthetic merge could not be built and rev fell back to the parent head. */
+  fallbackReason?: string;
+};
+
+/**
+ * Chooses the revision whose diff to HEAD is "this PR's own changes" on top of
+ * a stacked parent.
+ *
+ *  - Parent already contains everything the PR took from the base branch:
+ *    parent..HEAD is exactly the PR's own commits.
+ *  - The PR merged a newer base branch after branching from the parent (the
+ *    parent does not contain merge-base(base, head)): parent..HEAD would also
+ *    show the merged base-branch changes. Instead diff against the tree
+ *    produced by merging the parent head with merge-base(base, head), i.e.
+ *    "parent + base updates". Conflict resolutions made by the PR's merge
+ *    commit still show up as the PR's own changes.
+ *
+ * Never throws for merge problems; falls back to the parent head.
+ */
+export async function resolveStackedDiffBase(opts: {
+  worktreePath: string;
+  baseBranch: string;
+  headSha: string;
+  parentHeadSha: string;
+}): Promise<StackedDiffBase> {
+  const cwd = opts.worktreePath;
+  const parent = opts.parentHeadSha;
+  const baseRef = normalizeTarget(opts.baseBranch);
+  const mb = await git(cwd, ["merge-base", baseRef, opts.headSha]);
+  if (!mb.ok || !mb.stdout) {
+    return { rev: parent, excludesBaseMerge: false, fallbackReason: "merge base unavailable" };
+  }
+  if (await isAncestor(cwd, mb.stdout, parent)) {
+    return { rev: parent, excludesBaseMerge: false };
+  }
+  const merged = await execa("git", ["merge-tree", "--write-tree", parent, mb.stdout], {
+    cwd,
+    reject: false,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0" },
+    timeout: 60_000,
+  });
+  const tree = String(merged.stdout ?? "").split("\n")[0]?.trim() ?? "";
+  if (!/^[0-9a-f]{40}$|^[0-9a-f]{64}$/i.test(tree)) {
+    return { rev: parent, excludesBaseMerge: false, fallbackReason: "merge-tree failed" };
+  }
+  // Exit code 1 means conflicts: the tree contains conflict markers, so keep
+  // the plain parent diff rather than showing conflict markers as changes.
+  if (merged.exitCode !== 0) {
+    return {
+      rev: parent,
+      excludesBaseMerge: false,
+      fallbackReason: "parent head conflicts with the merged base branch",
+    };
+  }
+  return { rev: tree, excludesBaseMerge: true };
 }
