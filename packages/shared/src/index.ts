@@ -22,6 +22,7 @@ export type {
   IntegrationMismatch,
   IntegrationMismatchKind,
   LargeReviewConfig,
+  JiraContextConfig,
   RelationshipType,
   ReusabilityCandidate,
   ReviewDiagnostics,

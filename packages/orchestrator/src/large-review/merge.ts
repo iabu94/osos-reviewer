@@ -48,6 +48,8 @@ export async function mergeReports(opts: {
   request: ReviewRequest;
   metadata: ReviewMetadata;
   log?: (msg: string) => void;
+  /** Optional rendered Jira story context block added to the merge prompt. */
+  jiraContext?: string;
 }): Promise<ReviewReport> {
   const reviewed = opts.outcomes.filter((o) => o.status === "reviewed" && o.report);
   if (reviewed.length === 0) {
@@ -67,7 +69,7 @@ export async function mergeReports(opts: {
   let result = findings;
   try {
     const merged = await opts.runMerge(
-      buildMergePrompt({ request: opts.request, metadata: opts.metadata, outcomes: opts.outcomes, coverage: opts.coverage }),
+      buildMergePrompt({ request: opts.request, metadata: opts.metadata, outcomes: opts.outcomes, coverage: opts.coverage, jiraContext: opts.jiraContext }),
     );
     summary = merged.summary;
     const seen = new Set(findings.map(keyOf));

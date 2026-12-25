@@ -286,3 +286,46 @@ describe("stackedPrScoping", () => {
     expect(loadConfig({ ...baseEnv, STACKED_PR_SCOPING: "false" }).stackedPrScoping).toBe(false);
   });
 });
+
+describe("jiraContext", () => {
+  const creds = {
+    JIRA_BASE_URL: "https://example.atlassian.net/",
+    JIRA_EMAIL: "bot@example.com",
+    JIRA_API_TOKEN: "tok",
+  };
+  it("is disabled when Jira env vars are unset", () => {
+    const j = loadConfig({ ...baseEnv }).jiraContext!;
+    expect(j.enabled).toBe(false);
+    expect(j.disabledReason).toBe("not_configured");
+  });
+  it("is enabled by default when credentials are set, with defaults", () => {
+    const j = loadConfig({ ...baseEnv, ...creds }).jiraContext!;
+    expect(j.enabled).toBe(true);
+    expect(j.baseUrl).toBe("https://example.atlassian.net");
+    expect(j.timeoutMs).toBe(8000);
+    expect(j.maxChars).toBe(8000);
+    expect(j.maxTickets).toBe(4);
+  });
+  it("is disabled by JIRA_CONTEXT_ENABLED=false", () => {
+    const j = loadConfig({ ...baseEnv, ...creds, JIRA_CONTEXT_ENABLED: "false" }).jiraContext!;
+    expect(j.enabled).toBe(false);
+    expect(j.disabledReason).toBe("disabled");
+  });
+  it("stays disabled without throwing when credentials are incomplete or invalid", () => {
+    const partial = loadConfig({ ...baseEnv, JIRA_BASE_URL: creds.JIRA_BASE_URL, JIRA_CONTEXT_ENABLED: "true" }).jiraContext!;
+    expect(partial.enabled).toBe(false);
+    expect(partial.disabledReason).toBe("missing_credentials");
+    expect(partial.requested).toBe(true);
+    const bad = loadConfig({ ...baseEnv, ...creds, JIRA_BASE_URL: "not a url" }).jiraContext!;
+    expect(bad.enabled).toBe(false);
+    expect(bad.disabledReason).toBe("invalid_base_url");
+    const badNums = loadConfig({ ...baseEnv, ...creds, JIRA_TIMEOUT_MS: "abc", JIRA_MAX_CHARS: "-1" }).jiraContext!;
+    expect(badNums.timeoutMs).toBe(8000);
+    expect(badNums.maxChars).toBe(8000);
+  });
+  it("honors JIRA_TIMEOUT_MS and JIRA_MAX_CHARS", () => {
+    const j = loadConfig({ ...baseEnv, ...creds, JIRA_TIMEOUT_MS: "3000", JIRA_MAX_CHARS: "2000" }).jiraContext!;
+    expect(j.timeoutMs).toBe(3000);
+    expect(j.maxChars).toBe(2000);
+  });
+});

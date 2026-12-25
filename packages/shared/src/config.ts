@@ -1,6 +1,12 @@
 import { z } from "zod";
 import { ConfigError } from "./errors.js";
-import { FINDING_SEVERITY_ORDER, type AppConfig, type FindingSeverity, type RepoConfig } from "./types.js";
+import {
+  FINDING_SEVERITY_ORDER,
+  type AppConfig,
+  type FindingSeverity,
+  type JiraContextConfig,
+  type RepoConfig,
+} from "./types.js";
 
 const DEFAULT_TICKET_PATTERN = "[A-Z]+-\\d+";
 const DEFAULT_FALLBACK = "origin/develop";
@@ -14,6 +20,55 @@ const DEFAULT_TEAMS_WEBHOOK_PORT = 3080;
 const DEFAULT_MAX_CONCURRENT_REVIEWS = 2;
 const DEFAULT_REVIEW_RETRY_MAX = 2;
 const DEFAULT_MIN_ACTIONABLE_SEVERITY: FindingSeverity = "medium";
+const DEFAULT_JIRA_TIMEOUT_MS = 8_000;
+const DEFAULT_JIRA_MAX_CHARS = 8_000;
+const DEFAULT_JIRA_MAX_TICKETS = 4;
+
+/**
+ * Optional Jira story context. Enabled by default when JIRA_BASE_URL,
+ * JIRA_EMAIL and JIRA_API_TOKEN are all set; JIRA_CONTEXT_ENABLED=false disables
+ * it, and JIRA_CONTEXT_ENABLED=true with incomplete credentials leaves it
+ * disabled (reviews fail open without Jira context). Never throws, so a bad
+ * Jira setting cannot stop the service.
+ */
+function jiraContextConfig(env: NodeJS.ProcessEnv): JiraContextConfig {
+  const baseUrl = env.JIRA_BASE_URL?.trim() ?? "";
+  const email = env.JIRA_EMAIL?.trim() ?? "";
+  const apiToken = env.JIRA_API_TOKEN?.trim() ?? "";
+  const flag = env.JIRA_CONTEXT_ENABLED?.trim().toLowerCase();
+  const hasCredentials = Boolean(baseUrl && email && apiToken);
+  const validUrl = /^https?:\/\/\S+$/i.test(baseUrl);
+  let enabled = hasCredentials && validUrl;
+  let disabledReason: JiraContextConfig["disabledReason"];
+  if (flag === "false" || flag === "0") {
+    enabled = false;
+    disabledReason = "disabled";
+  } else if (!hasCredentials) {
+    disabledReason =
+      baseUrl || email || apiToken || flag === "true" || flag === "1"
+        ? "missing_credentials"
+        : "not_configured";
+  } else if (!validUrl) {
+    disabledReason = "invalid_base_url";
+  }
+  const intOr = (key: string, fallback: number): number => {
+    const raw = env[key]?.trim();
+    if (!raw) return fallback;
+    const value = Number(raw);
+    return Number.isInteger(value) && value > 0 ? value : fallback;
+  };
+  return {
+    enabled,
+    requested: flag === "true" || flag === "1",
+    ...(disabledReason ? { disabledReason } : {}),
+    baseUrl: baseUrl.replace(/\/+$/, ""),
+    email,
+    apiToken,
+    timeoutMs: intOr("JIRA_TIMEOUT_MS", DEFAULT_JIRA_TIMEOUT_MS),
+    maxChars: intOr("JIRA_MAX_CHARS", DEFAULT_JIRA_MAX_CHARS),
+    maxTickets: DEFAULT_JIRA_MAX_TICKETS,
+  };
+}
 
 function minActionableSeverity(env: NodeJS.ProcessEnv): FindingSeverity {
   const raw = env.GITHUB_REVIEW_MIN_ACTIONABLE_SEVERITY?.trim().toLowerCase();
@@ -172,6 +227,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
       Boolean(env.GITHUB_TOKEN) && env.GITHUB_REVIEW_DELIVERY !== "false",
     githubReviewMinActionableSeverity: minActionableSeverity(env),
     stackedPrScoping: env.STACKED_PR_SCOPING !== "false",
+    jiraContext: jiraContextConfig(env),
     maxConcurrentReviews,
     reviewRetryMax,
     largeReview: {
