@@ -1,6 +1,7 @@
 import type { ReviewMetadata, ReviewRequest } from "@osos-reviewer/shared";
 import {
   REPO_CONVENTION_GUIDANCE_LINES,
+  jiraContextLines,
   stackedScopeLines,
   UNTRUSTED_CONTENT_GUARD_LINES as GUARD_LINES,
 } from "../prompt.js";
@@ -18,6 +19,8 @@ export function buildClusterPrompt(input: {
   primaryWorktree: string;
   backendRepoIds: string[];
   frontendRepoIds: string[];
+  /** Optional rendered Jira story context block. */
+  jiraContext?: string;
 }): string {
   const backendIdsJson = JSON.stringify(input.backendRepoIds);
   const frontendIdsJson = JSON.stringify(input.frontendRepoIds);
@@ -81,6 +84,7 @@ export function buildClusterPrompt(input: {
     `backendRepoIds: ${backendIdsJson}`,
     `frontendRepoIds: ${frontendIdsJson}`,
     "",
+    ...jiraContextLines(input.jiraContext),
     "--- BEGIN PRE-SUPPLIED CONTEXT ---",
     input.contextPack,
     "--- END PRE-SUPPLIED CONTEXT ---",
@@ -96,6 +100,8 @@ export function buildMergePrompt(input: {
   metadata: ReviewMetadata;
   outcomes: ClusterOutcome[];
   coverage: CoverageInfo;
+  /** Optional rendered Jira story context block. */
+  jiraContext?: string;
 }): string {
   const withFindings = input.outcomes.filter((o) => o.status === "reviewed" && o.report && o.report.findings.length > 0);
   const clean = input.outcomes.filter((o) => o.status === "reviewed" && o.report && o.report.findings.length === 0);
@@ -130,6 +136,7 @@ export function buildMergePrompt(input: {
     `Ticket: ${input.metadata.ticketId ?? "none (no ticket id found in PR title or branch)"}`,
     ...stackedScopeLines(input.metadata),
     "",
+    ...jiraContextLines(input.jiraContext),
     "--- BEGIN CLUSTER RESULTS ---",
     ...sections,
     clean.length ? `Clusters with no findings: ${clean.map((o) => o.cluster.name).join(", ")}` : "",

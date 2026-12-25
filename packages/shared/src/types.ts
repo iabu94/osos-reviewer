@@ -59,6 +59,21 @@ export interface LargeReviewConfig {
   totalTimeoutMs: number;
 }
 
+export interface JiraContextConfig {
+  /** True when Jira context should be fetched for reviews. */
+  enabled: boolean;
+  /** True when JIRA_CONTEXT_ENABLED was explicitly set to true. */
+  requested: boolean;
+  disabledReason?: "disabled" | "not_configured" | "missing_credentials" | "invalid_base_url";
+  baseUrl: string;
+  email: string;
+  /** Secret. Never log. */
+  apiToken: string;
+  timeoutMs: number;
+  maxChars: number;
+  maxTickets: number;
+}
+
 export interface AppConfig {
   databaseUrl: string;
   worktreeRoot: string;
@@ -89,6 +104,8 @@ export interface AppConfig {
   githubReviewMinActionableSeverity?: FindingSeverity;
   /** Scope stacked PRs to commits on top of their closest open parent PR (default true). */
   stackedPrScoping: boolean;
+  /** Optional Jira story context for reviews. Absent means not configured. */
+  jiraContext?: JiraContextConfig;
   maxConcurrentReviews: number;
   reviewRetryMax: number;
   largeReview: LargeReviewConfig;

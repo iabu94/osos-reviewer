@@ -64,6 +64,7 @@ describe("resolvePrBranchesViaGithub", () => {
       targetBranch: "develop",
       headRef: "feature/ABC-1",
       title: "",
+      body: "",
     });
   });
 

@@ -122,6 +122,12 @@ curl -s http://localhost:11434/v1/embeddings \
 | `REVIEW_RETRY_MAX` | `2` |
 | `NGROK_AUTHTOKEN` | required only for `docker compose --profile tunnel` |
 | `NGROK_DOMAIN` | reserved hostname (default `primarily-live-stag.ngrok-free.app`) |
+| `JIRA_BASE_URL` | optional — Jira Cloud site, e.g. `https://your-site.atlassian.net` |
+| `JIRA_EMAIL` | optional — Atlassian account email used for Jira API Basic auth |
+| `JIRA_API_TOKEN` | optional — Jira API token (secret; never logged) |
+| `JIRA_CONTEXT_ENABLED` | enabled when `JIRA_BASE_URL`, `JIRA_EMAIL` and `JIRA_API_TOKEN` are all set; set `false` to disable |
+| `JIRA_TIMEOUT_MS` | `8000` — per-issue Jira request timeout |
+| `JIRA_MAX_CHARS` | `8000` — maximum size of the Jira context block injected into review prompts |
 
 ## Test & smoke
 
@@ -339,3 +345,11 @@ When `GITHUB_TOKEN` is set and `GITHUB_REVIEW_DELIVERY` is not `false`, the Team
 ## Stacked PR scoping
 
 When a PR is stacked on another **open** PR in the same repo that targets the same base branch, the review is scoped to the PR's own commits on top of that parent PR instead of the full diff against the base branch. Candidate parents (drafts included) come from `GET /repos/{owner}/{repo}/pulls?state=open&base=<base>`; a candidate head `P` is a strict stack parent when `P` is neither the PR head nor `merge-base(base, head)`, `P` is an ancestor of the head, `P` is not contained in the base branch, and `P` shares history with the base branch (`P` need not contain `merge-base(base, head)`, because the stacked PR may have merged a newer base branch). The closest parent (fewest commits to the head; ties by most recently updated, then highest PR number) is used, and the focused diff, PR delta indexing, prompts, and the posted summary use `P..head`. If the stacked PR merged base-branch commits that `P` does not contain, the diff is taken against the tree of merging `P` with `merge-base(base, head)` instead, so base-branch changes are excluded too (if that merge conflicts, the review falls back to `P..head`). Findings on the primary repo that point at files or lines outside this scoped diff (for example parent-PR code in a file the stacked PR only touched lightly) are dropped before the report is posted. If no parent is found, the GitHub lookup fails, or git checks fail, the review falls back to the normal `base..head` diff. Disable with `STACKED_PR_SCOPING=false`.
+
+## Jira story context (optional)
+
+When `JIRA_BASE_URL`, `JIRA_EMAIL` and `JIRA_API_TOKEN` are set (and `JIRA_CONTEXT_ENABLED` is not `false`), each review looks for Jira issue keys (for example `FSC-4238`, `OBPP-17371`) in the PR title, head branch, and PR description, in that order. Keys are deduplicated and at most 4 are used; technical look-alikes such as `UTF-8` or `SHA-256` and placeholder ids such as `XX-0000` are ignored.
+
+Each key is fetched from Jira Cloud REST API v3 (`GET /rest/api/3/issue/<key>?fields=summary,description,issuetype,status,comment`) with Basic auth. The description and the latest comments (up to 5 per issue) are converted from Atlassian Document Format to plain text and added to the single-pass, cluster, and merge review prompts as a bounded "Jira story context" block (`JIRA_MAX_CHARS`). The prompt tells the reviewer to treat behavior explicitly requested by the story or decided in BA/team comments as an intentional product decision, while still flagging genuine bugs, security issues, and mismatches with those requirements. Jira text is treated as untrusted data.
+
+This is fail open: if Jira is not configured, or a request fails (401/403/404/5xx, network error, timeout), a warning is logged without credentials and the review continues without that Jira context.

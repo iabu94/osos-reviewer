@@ -11,6 +11,8 @@ export type GithubPullDetails = {
   headRef: string;
   baseRef: string;
   filePaths: string[];
+  /** PR description (may reference Jira tickets); empty when absent. */
+  body: string;
 };
 
 function githubHeaders(token: string): HeadersInit {
@@ -37,6 +39,7 @@ export async function fetchGithubPullDetails(
   }
   const pullJson = (await pullRes.json()) as {
     title?: string;
+    body?: string | null;
     head: { ref: string; sha: string };
     base: { ref: string };
   };
@@ -80,6 +83,7 @@ export async function fetchGithubPullDetails(
     headRef: pullJson.head.ref,
     baseRef: pullJson.base.ref,
     filePaths,
+    body: typeof pullJson.body === "string" ? pullJson.body : "",
   };
 }
 
@@ -93,6 +97,7 @@ export async function resolvePrBranchesViaGithub(
     targetBranch: details.baseRef,
     headRef: details.headRef,
     title: details.title,
+    body: details.body,
   };
 }
 
