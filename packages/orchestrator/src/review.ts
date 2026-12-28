@@ -683,6 +683,7 @@ export async function runReview(
       backendRepoIds: repoIdsByRole(deps.config, "backend"),
       frontendRepoIds: repoIdsByRole(deps.config, "frontend"),
       jiraContext,
+      excludedFiles: triage.excluded,
     });
     log("review stage: run Claude review");
     const claude = await runClaude({ ...claudeOpts, prompt });

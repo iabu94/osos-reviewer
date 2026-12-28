@@ -69,6 +69,7 @@ function baseConfig(): AppConfig {
       clusterMaxChars: 40000,
       clusterConcurrency: 2,
       totalTimeoutMs: 900000,
+      maxClusters: 20,
     },
   };
 }

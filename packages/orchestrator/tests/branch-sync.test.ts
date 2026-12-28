@@ -31,6 +31,33 @@ describe("isLongLivedBranch", () => {
       expect(isLongLivedBranch(ref), ref).toBe(false);
     }
   });
+
+  it("recognizes suffixed sprint branches and module/version integration branches", () => {
+    for (const ref of [
+      "fsc/v14/sprint-16-pre-angular-update",
+      "feature/finance/FSC-013/BE/sprint-12",
+      "feature/cms-sms/CM-014/FE/sprint-36",
+      "feature/platform/version/0.14.0",
+      "feature/pmo-dms/version/0.14.0",
+      "feature/hcm/hr-talent-version-14",
+      "origin/feature/hcm/hr-talent-version-14",
+    ]) {
+      expect(isLongLivedBranch(ref), ref).toBe(true);
+    }
+  });
+
+  it("does not classify individual ticket or feature branches as long-lived", () => {
+    for (const ref of [
+      "develop/PMO-DMS/janinduosos/OOTB-19166",
+      "CM-9953",
+      "crm-selector-prefix-cm-0001",
+      "feature/OBPP-12345-fix-bug",
+      "develop/sprint-17/FSC-5328/mimiOSOS/pull",
+      "feature/version-bump-fix",
+    ]) {
+      expect(isLongLivedBranch(ref), ref).toBe(false);
+    }
+  });
 });
 
 describe("detectBranchSyncPr", () => {
@@ -87,5 +114,82 @@ describe("detectBranchSyncPr", () => {
     for (const c of cases) {
       expect(detectBranchSyncPr(c), c.title).toEqual({ isSync: false });
     }
+  });
+
+  describe("newly missed branch-sync PRs", () => {
+    it.each([
+      {
+        pr: "ososerp#16596",
+        headRef: "feature/finance/FSC-013/BE/sprint-12",
+        baseRef: "fsc/v14/feature",
+        title: "feat(Finance): Update FSC feature 14 with FSC feature 13 [FSC-0000]",
+      },
+      {
+        pr: "ososerp#16604",
+        headRef: "version/0.14.0",
+        baseRef: "feature/hcm/hr-talent-version-14",
+        title: "feat(LND): Update hcm feature branch from v14 [TM-0000]",
+      },
+      {
+        pr: "ososerp#16611",
+        headRef: "user/sprint-43/gayasosos/hr-talent-version-14-conflict",
+        baseRef: "feature/hcm/hr-talent-version-14",
+        title: "feat(HumanResource): Update feature branch [HRMS-20053]",
+      },
+      {
+        pr: "ososerp-web#7520",
+        headRef: "fsc/v14/sprint-16-pre-angular-update",
+        baseRef: "fsc/v14/sprint-16",
+        title: "feat(UI): Update FSC sprint 16 with FSC 16 pre update [FSC-0000]",
+      },
+      {
+        pr: "ososerp-web#7526",
+        headRef: "develop/sprint-17/FSC-5328/mimiOSOS/pull",
+        baseRef: "fsc/v14/qa",
+        title: "feat(UI): Update FSC Feature 14 QA with FSC feature 14 [FSC-00001]",
+      },
+    ])("skips $pr", (c) => {
+      expect(detectBranchSyncPr(c).isSync, c.pr).toBe(true);
+    });
+
+    it("detects sync titles even when the head branch is not long-lived", () => {
+      const cases = [
+        { headRef: "sync/hcm-from-v14", baseRef: "feature/hcm/hr-talent-version-14", title: "feat(LND): Update hcm feature branch from v14 [TM-0000]" },
+        { headRef: "chore/update-hcm", baseRef: "feature/hcm/hr-talent-version-14", title: "feat(HumanResource): Update feature branch [HRMS-20053]" },
+        { headRef: "chore/x", baseRef: "version/0.14.0", title: "chore: Update backend from version/0.13.0" },
+        { headRef: "chore/x", baseRef: "fsc/v14/sprint-17", title: "chore(FSC): Update sprint branch" },
+        { headRef: "chore/x", baseRef: "fsc/v14/qa", title: "chore(FSC): Update qa branch from feature" },
+        { headRef: "chore/x", baseRef: "feature/platform/version/0.14.0", title: "chore: Update platform feature branch with version/0.14.0" },
+      ];
+      for (const c of cases) {
+        expect(detectBranchSyncPr(c), c.title).toEqual({ isSync: true, reason: "branch_sync_title" });
+      }
+    });
+  });
+
+  describe("normal PRs are not treated as branch sync", () => {
+    it.each([
+      { headRef: "develop/PMO-DMS/janinduosos/OOTB-19166", baseRef: "version/0.14.0", title: "feat(PMO): Seed PMO report datasets [OOTB-19166]" },
+      { headRef: "CM-9953", baseRef: "version/0.14.0", title: "feat(SMS): Update tender audit field names [CM-9953]" },
+      { headRef: "crm-selector-prefix-cm-0001", baseRef: "version/0.14.0", title: "feat(CRM): Add selector prefix [CM-0001]" },
+      { headRef: "feature/OBPP-12345-fix-bug", baseRef: "version/0.14.0", title: "fix(OBPP): Fix bug [OBPP-12345]" },
+      { headRef: "feature/sms/CM-9953-audit", baseRef: "version/0.14.0", title: "feat(UI): Update user profile form" },
+      { headRef: "feature/ui/profile", baseRef: "fsc/v14/sprint-17", title: "feat(UI): Update user profile form with new avatar upload" },
+      { headRef: "feature/sms/negotiation", baseRef: "version/0.14.0", title: "feat(SMS): Update negotiation round lock with audit logging" },
+      { headRef: "feature/x", baseRef: "version/0.14.0", title: "feat: Update sprint planning notes" },
+      { headRef: "develop/sprint-17/FSC-5328/mimiOSOS/pull", baseRef: "fsc/v14/sprint-17", title: "feat(FSC): Add tax authority drawer [FSC-5328]" },
+    ])("$title ($headRef -> $baseRef)", (c) => {
+      expect(detectBranchSyncPr(c)).toEqual({ isSync: false });
+    });
+
+    it("still does not skip a cherry-pick whose title mentions updating a feature branch", () => {
+      expect(
+        detectBranchSyncPr({
+          headRef: "cherry/x",
+          baseRef: "feature/hcm/hr-talent-version-14",
+          title: "fix(HCM): Cherry-pick update feature branch fix [HRMS-1]",
+        }),
+      ).toEqual({ isSync: false });
+    });
   });
 });

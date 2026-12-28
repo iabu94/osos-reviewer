@@ -22,7 +22,7 @@ import { buildClusterPrompt } from "./prompts.js";
 import { reviewClusters } from "./run-clusters.js";
 import { ClusterTimeoutError, type Cluster, type CoverageInfo, type TriageResult } from "./types.js";
 
-export { triageDiff } from "./triage.js";
+export { excludedFilesManifestLines, triageDiff } from "./triage.js";
 export type { CoverageInfo, TriageResult } from "./types.js";
 
 export type LargeReviewResult =
@@ -124,6 +124,28 @@ export async function reviewLarge(input: {
   const clusterNames = clusters.map((c) => c.name);
   log(`large-review: ${clusters.length} clusters`);
 
+  // Safety cap: a runaway cluster count (typically a huge branch-sync/promotion PR
+  // that slipped past the webhook filter) would spawn dozens of Claude sessions
+  // and can exhaust the Claude session limit. Fail before any Claude call.
+  const maxClusters = cfg.maxClusters;
+  if (maxClusters > 0 && clusters.length > maxClusters) {
+    const message =
+      `Clustered review skipped: the PR was split into ${clusters.length} clusters, above the LARGE_REVIEW_MAX_CLUSTERS limit of ${maxClusters}. No Claude calls were made. This often means a branch-sync/promotion PR; review it manually or raise LARGE_REVIEW_MAX_CLUSTERS.`;
+    log(`large-review: ${message}`);
+    return {
+      status: "failed",
+      error: { code: "large_review_cluster_limit", message },
+      coverage: {
+        totalClusters: clusters.length,
+        reviewedClusters: 0,
+        unreviewedFiles: clusters.flatMap((c) => c.files.map((f) => f.path)),
+        excluded: triage.excluded,
+        truncatedFiles: [],
+      },
+      diagnostics,
+    };
+  }
+
   const contextDeps: ContextPackDeps = {
     pool: input.pool,
     embedder: input.embedder,
@@ -183,6 +205,7 @@ export async function reviewLarge(input: {
       backendRepoIds,
       frontendRepoIds,
       jiraContext: input.jiraContext,
+      excludedFiles: triage.excluded,
     });
     try {
       const report = await callClaude(prompt);

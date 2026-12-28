@@ -206,3 +206,30 @@ function cutLines(lines: string[], max: number): string {
   }
   return out;
 }
+
+const MANIFEST_MAX_PATHS_PER_REASON = 25;
+
+/**
+ * Concise manifest of files triage left out of the inline diff, grouped by reason.
+ * These files ARE part of the PR; they are only omitted from the diff for size or
+ * because they are generated. Listing them (especially database migrations) stops
+ * the reviewer from claiming, for example, that a migration is missing.
+ * Returns [] when nothing was excluded.
+ */
+export function excludedFilesManifestLines(
+  excluded: ReadonlyArray<{ path: string; reason: string }>,
+): string[] {
+  if (excluded.length === 0) return [];
+  const byReason = new Map<string, string[]>();
+  for (const e of excluded) byReason.set(e.reason, [...(byReason.get(e.reason) ?? []), e.path]);
+  const lines = [
+    "PR files omitted from the diff below (manifest):",
+    "- These files ARE part of this pull request; they are only left out of the inline diff for size or because they are generated. Do NOT report them as missing (for example, do not claim a database migration is missing when a migration file is listed here). Read them in the worktree if you need their contents.",
+  ];
+  for (const [reason, paths] of byReason) {
+    const shown = paths.slice(0, MANIFEST_MAX_PATHS_PER_REASON).join(", ");
+    const more = paths.length > MANIFEST_MAX_PATHS_PER_REASON ? ", and " + (paths.length - MANIFEST_MAX_PATHS_PER_REASON) + " more" : "";
+    lines.push("- " + reason + " (" + paths.length + "): " + shown + more);
+  }
+  return [...lines, ""];
+}

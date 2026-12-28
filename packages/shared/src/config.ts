@@ -249,6 +249,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
       clusterMaxChars: positiveInt(env, "CLUSTER_MAX_CHARS", 40_000),
       clusterConcurrency: positiveInt(env, "CLUSTER_CONCURRENCY", 2),
       totalTimeoutMs: positiveInt(env, "REVIEW_TOTAL_TIMEOUT_MS", 900_000),
+      maxClusters: positiveInt(env, "LARGE_REVIEW_MAX_CLUSTERS", 20),
     },
   };
 }

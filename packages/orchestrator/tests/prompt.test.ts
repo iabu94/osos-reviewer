@@ -135,3 +135,36 @@ describe("buildReviewPrompt", () => {
     );
   });
 });
+
+describe("buildReviewPrompt excluded-file manifest and verification", () => {
+  const base = {
+    request: { prUrl: "https://github.com/acme/be/pull/1", reviewId: "rev1" },
+    metadata: minimalMetadata,
+    diff: "+line\n",
+    primaryWorktree: "/tmp/p",
+    backendRepoIds: ["be"],
+    frontendRepoIds: ["fe"],
+  };
+
+  it("lists excluded migration files as part of the PR before the diff", () => {
+    const prompt = buildReviewPrompt({
+      ...base,
+      excludedFiles: [{ path: "src/DbMigrator/Migrations/20261228_AddPmo.cs", reason: "database migration" }],
+    });
+    expect(prompt).toContain("ARE part of this pull request");
+    expect(prompt).toContain("database migration (1): src/DbMigrator/Migrations/20261228_AddPmo.cs");
+    expect(prompt.indexOf("Migrations/20261228_AddPmo.cs")).toBeLessThan(prompt.indexOf("--- BEGIN FOCUSED DIFF ---"));
+  });
+
+  it("omits the manifest when nothing was excluded", () => {
+    expect(buildReviewPrompt(base)).not.toContain("PR files omitted from the diff below");
+    expect(buildReviewPrompt({ ...base, excludedFiles: [] })).not.toContain("PR files omitted from the diff below");
+  });
+
+  it("asks the reviewer to verify CRITICAL/HIGH findings against surrounding code", () => {
+    const prompt = buildReviewPrompt(base);
+    expect(prompt).toContain("Before reporting any CRITICAL or HIGH finding, verify the claimed behavior");
+    expect(prompt).toContain("constructors, exception types, extension methods, and custom parsers/helpers");
+    expect(prompt).toContain("drop the finding");
+  });
+});

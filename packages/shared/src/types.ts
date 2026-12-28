@@ -57,6 +57,8 @@ export interface LargeReviewConfig {
   clusterMaxChars: number;
   clusterConcurrency: number;
   totalTimeoutMs: number;
+  /** Safety cap: clustered reviews with more clusters than this fail before any Claude call. */
+  maxClusters: number;
 }
 
 export interface JiraContextConfig {

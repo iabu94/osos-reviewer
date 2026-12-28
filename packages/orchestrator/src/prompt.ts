@@ -1,4 +1,5 @@
 import type { ReviewMetadata, ReviewRequest } from "@osos-reviewer/shared";
+import { excludedFilesManifestLines } from "./large-review/triage.js";
 
 /** Stacked-PR scoping note shared by the single-pass, cluster, and merge prompts. */
 export function stackedScopeLines(metadata: ReviewMetadata): string[] {
@@ -32,6 +33,11 @@ export const REPO_CONVENTION_GUIDANCE_LINES: readonly string[] = [
   "- Classify pure style preferences, minor duplication nits, and 'confirm this' notes as low or info, or omit them when they are noise.",
 ];
 
+/** Verification step shared by the single-pass, cluster, and merge prompts, to avoid false CRITICAL/HIGH findings. */
+export const HIGH_SEVERITY_VERIFICATION_LINES: readonly string[] = [
+  "Before reporting any CRITICAL or HIGH finding, verify the claimed behavior in the checked-out code: read the actual definitions of the called classes, constructors, exception types, extension methods, and custom parsers/helpers (for example a constructor that validates or throws, or a custom query parser that handles quoting). If the surrounding code already prevents or handles the claimed issue, drop the finding.",
+];
+
 /**
  * Guidance and Jira story context block shared by the single-pass, cluster, and
  * merge prompts. Empty when no Jira context was loaded.
@@ -62,6 +68,8 @@ export function buildReviewPrompt(input: {
   frontendRepoIds: string[];
   /** Optional rendered Jira story context block. */
   jiraContext?: string;
+  /** Files triage omitted from the diff; listed as a manifest so they are not reported missing. */
+  excludedFiles?: ReadonlyArray<{ path: string; reason: string }>;
 }): string {
   const backendIdsJson = JSON.stringify(input.backendRepoIds);
   const frontendIdsJson = JSON.stringify(input.frontendRepoIds);
@@ -98,6 +106,7 @@ export function buildReviewPrompt(input: {
     "- If no actionable issues were identified, state that clearly; this does not guarantee the PR is defect-free.",
     "",
     ...REPO_CONVENTION_GUIDANCE_LINES,
+    ...HIGH_SEVERITY_VERIFICATION_LINES,
     "",
     "The host enforces JSON Schema via Claude structured output. Required report fields: summary (string) and findings (array).",
     "",
@@ -118,6 +127,7 @@ export function buildReviewPrompt(input: {
     `frontendRepoIds: ${frontendIdsJson}`,
     "",
     ...jiraContextLines(input.jiraContext),
+    ...excludedFilesManifestLines(input.excludedFiles ?? []),
     "--- BEGIN FOCUSED DIFF ---",
     input.diff,
     "--- END FOCUSED DIFF ---",
