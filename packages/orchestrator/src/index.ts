@@ -61,3 +61,9 @@ export {
   resolveMcpLaunch,
 } from "./teams-runtime.js";
 export type { TeamsRuntime } from "./teams-runtime.js";
+
+export {
+  detectBranchSyncPr,
+  isLongLivedBranch,
+  type BranchSyncDetection,
+} from "./branch-sync.js";

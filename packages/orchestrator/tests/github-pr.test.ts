@@ -158,6 +158,43 @@ describe("listCompanionPulls", () => {
     ).resolves.toHaveLength(1);
     expect(calls).toBe(2);
   });
+
+  it("preserves draft flag and author login when present", async () => {
+    const fetchImpl = (async () =>
+      new Response(
+        JSON.stringify([
+          {
+            number: 16582,
+            title: "fix(EDM): Tax views [FSC-5099]",
+            state: "open",
+            draft: true,
+            user: { login: "ShaimaAlariemi" },
+            merged_at: null,
+            updated_at: "2026-12-24T18:00:00Z",
+            head: { ref: "develop/edm/sprint-17/tax/ShaimaAlariemi/FSC-2824/tax-list-views-to-feature" },
+            base: { ref: "fsc/v14/feature" },
+          },
+        ]),
+        { status: 200 },
+      )) as typeof fetch;
+    const pulls = await listCompanionPulls("pbsgears/ososerp", {
+      fetchImpl,
+      ttlMs: 0,
+    });
+    expect(pulls).toEqual([
+      {
+        number: 16582,
+        title: "fix(EDM): Tax views [FSC-5099]",
+        state: "open",
+        draft: true,
+        author: "ShaimaAlariemi",
+        mergedAt: null,
+        updatedAt: "2026-12-24T18:00:00Z",
+        headRef: "develop/edm/sprint-17/tax/ShaimaAlariemi/FSC-2824/tax-list-views-to-feature",
+        baseRef: "fsc/v14/feature",
+      },
+    ]);
+  });
 });
 
 describe("listOpenPullsForBase", () => {

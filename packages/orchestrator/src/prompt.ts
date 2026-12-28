@@ -73,6 +73,8 @@ export function buildReviewPrompt(input: {
     "Do not skip coding-standard checks because the rules seem familiar.",
     "When the diff touches routes, endpoints, MapGroup, or API paths, query get_coding_standards for",
     'route/endpoint naming with category: "coding-standards" and technology: "dotnet" (and angular when FE API clients change).',
+    "When the diff touches EF Core migrations, model snapshots, DbContext, or entity configurations, query get_coding_standards for",
+    'migration and schema conventions with category: "coding-standards" and technology: "database".',
     "Base coding_standard findings on retrieved rules; cite the returned rule text as evidence.",
     "",
     ...UNTRUSTED_CONTENT_GUARD_LINES,

@@ -13,6 +13,7 @@ import {
   TEAMS_WEBHOOK_WORKER,
   GITHUB_WEBHOOK_SECRET,
   GITHUB_WEBHOOK_REPOS,
+  GITHUB_WEBHOOK_SKIP_BRANCH_SYNC,
 } from "./review-tokens.js";
 
 async function bootstrap(): Promise<void> {
@@ -44,6 +45,10 @@ async function bootstrap(): Promise<void> {
       {
         provide: GITHUB_WEBHOOK_REPOS,
         useValue: runtime.config.repos,
+      },
+      {
+        provide: GITHUB_WEBHOOK_SKIP_BRANCH_SYNC,
+        useValue: runtime.config.skipBranchSyncPrs,
       },
       RuntimeShutdownService,
     ],

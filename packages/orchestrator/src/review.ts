@@ -50,6 +50,8 @@ export type PrBranches = {
   title?: string;
   /** PR description, used to find referenced Jira tickets when present. */
   body?: string;
+  /** PR author login, used as a signal for heuristic companion PR matching. */
+  author?: string;
 };
 
 export type ReviewDeps = {
@@ -386,6 +388,9 @@ export async function runReview(
       candidates,
       ticketIds,
       ticketPattern: deps.config.ticketPattern,
+      primaryHeadRef: branches.headRef,
+      primaryTitle: branches.title,
+      primaryAuthor: branches.author,
       primaryBaseRef: branches.targetBranch,
       fallbackBranch: deps.config.companionFallbackBranch,
     });

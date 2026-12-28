@@ -79,7 +79,56 @@ const NON_JIRA_PREFIXES = new Set([
   "VERSION",
   "REV",
   "V",
+  "VER",
   "COVID19",
+  // Branch, git, process and tooling tokens commonly found in branch names or PR templates
+  "SPRINT",
+  "MAIN",
+  "MASTER",
+  "DEVELOP",
+  "DEV",
+  "FEATURE",
+  "RELEASE",
+  "HOTFIX",
+  "BUGFIX",
+  "BRANCH",
+  "STAGE",
+  "STAGING",
+  "PROD",
+  "BUILD",
+  "RC",
+  "ALPHA",
+  "BETA",
+  "TEST",
+  "DEMO",
+  "SYNC",
+  "MERGE",
+  "PR",
+  "MR",
+  "ISSUE",
+  "NODE",
+  "NPM",
+  "PNPM",
+  "ANGULAR",
+  "SQL",
+  "PG",
+  "DB",
+  "API",
+  "UI",
+  "FE",
+  "BE",
+  "WEB",
+  "APP",
+  "IOS",
+  "ANDROID",
+  "DOCKER",
+  "K8S",
+  "AWS",
+  "GCP",
+  "AZURE",
+  "GIT",
+  "GITHUB",
+  "GITLAB",
 ]);
 
 /** Jira key shape: project key (letter followed by letters/digits) + dash + number. */
@@ -89,7 +138,23 @@ function isPlaceholder(digits: string): boolean {
   return /^0+$/.test(digits) || /^0{4,}\d$/.test(digits);
 }
 
-function keysIn(text: string | undefined): string[] {
+/**
+ * Strips non-Jira URLs from a PR body so documentation or checklist links
+ * (e.g. `https://basarat.gitbook.io/typescript/main-1/barrel`) do not produce
+ * bogus ticket keys. Jira browse URLs (`.../browse/KEY-123`) preserve their key.
+ */
+function sanitizeBodyForJiraKeys(body: string | undefined): string | undefined {
+  if (!body) return body;
+  return body.replace(/https?:\/\/[^\s)\]>'"]+/gi, (url) => {
+    const browseMatch = /\/browse\/([A-Za-z][A-Za-z0-9]+-\d+)(?![A-Za-z0-9])/i.exec(url);
+    return browseMatch ? ` ${browseMatch[1]} ` : " ";
+  });
+}
+
+function keysIn(
+  text: string | undefined,
+  allowedPrefixes?: ReadonlySet<string>,
+): string[] {
   if (!text) return [];
   const out: string[] = [];
   for (const m of text.matchAll(JIRA_KEY_RE)) {
@@ -100,7 +165,7 @@ function keysIn(text: string | undefined): string[] {
     const prefix = rawPrefix.toUpperCase();
     const digits = m[2]!;
     if (NON_JIRA_PREFIXES.has(prefix) || isPlaceholder(digits)) continue;
-    // Prefixes that are purely a version marker like "UTF8-..." are kept only if not denied.
+    if (allowedPrefixes && allowedPrefixes.size > 0 && !allowedPrefixes.has(prefix)) continue;
     const key = `${prefix}-${digits}`;
     if (!out.includes(key)) out.push(key);
   }
@@ -110,14 +175,27 @@ function keysIn(text: string | undefined): string[] {
 /**
  * Jira keys referenced by a PR, deduplicated, in priority order: title, then
  * head branch, then body. Bounded to `maxTickets` (default {@link JIRA_MAX_TICKETS}).
+ * When `allowedProjectKeys` is non-empty, only keys whose prefix is in that set
+ * are returned. Filtering happens before applying `maxTickets` so non-ticket
+ * tokens cannot consume the ticket cap.
  */
 export function extractJiraKeys(
   input: { title?: string; headRef?: string; body?: string },
   maxTickets: number = JIRA_MAX_TICKETS,
+  allowedProjectKeys?: readonly string[],
 ): string[] {
+  const allowedPrefixes =
+    allowedProjectKeys && allowedProjectKeys.length > 0
+      ? new Set(allowedProjectKeys.map((k) => k.trim().toUpperCase()).filter(Boolean))
+      : undefined;
   const out: string[] = [];
-  for (const text of [input.title, input.headRef, input.body]) {
-    for (const key of keysIn(text)) {
+  const sources = [
+    input.title,
+    input.headRef,
+    sanitizeBodyForJiraKeys(input.body),
+  ];
+  for (const text of sources) {
+    for (const key of keysIn(text, allowedPrefixes)) {
       if (!out.includes(key)) out.push(key);
     }
   }
@@ -449,6 +527,7 @@ export async function loadJiraContextForPr(input: {
     const keys = extractJiraKeys(
       { title: input.title, headRef: input.headRef, body: input.body },
       cfg.maxTickets,
+      cfg.projectKeys,
     );
     if (keys.length === 0) return undefined;
 

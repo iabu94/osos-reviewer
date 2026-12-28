@@ -57,6 +57,17 @@ function jiraContextConfig(env: NodeJS.ProcessEnv): JiraContextConfig {
     const value = Number(raw);
     return Number.isInteger(value) && value > 0 ? value : fallback;
   };
+  const rawProjectKeys = env.JIRA_PROJECT_KEYS?.trim();
+  const projectKeys = rawProjectKeys
+    ? [
+        ...new Set(
+          rawProjectKeys
+            .split(",")
+            .map((k) => k.trim().toUpperCase())
+            .filter(Boolean),
+        ),
+      ]
+    : undefined;
   return {
     enabled,
     requested: flag === "true" || flag === "1",
@@ -67,6 +78,7 @@ function jiraContextConfig(env: NodeJS.ProcessEnv): JiraContextConfig {
     timeoutMs: intOr("JIRA_TIMEOUT_MS", DEFAULT_JIRA_TIMEOUT_MS),
     maxChars: intOr("JIRA_MAX_CHARS", DEFAULT_JIRA_MAX_CHARS),
     maxTickets: DEFAULT_JIRA_MAX_TICKETS,
+    ...(projectKeys && projectKeys.length > 0 ? { projectKeys } : {}),
   };
 }
 
@@ -227,6 +239,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
       Boolean(env.GITHUB_TOKEN) && env.GITHUB_REVIEW_DELIVERY !== "false",
     githubReviewMinActionableSeverity: minActionableSeverity(env),
     stackedPrScoping: env.STACKED_PR_SCOPING !== "false",
+    skipBranchSyncPrs: env.SKIP_BRANCH_SYNC_PRS !== "false",
     jiraContext: jiraContextConfig(env),
     maxConcurrentReviews,
     reviewRetryMax,
