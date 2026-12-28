@@ -183,6 +183,7 @@ describe("loadConfig", () => {
       clusterMaxChars: 40000,
       clusterConcurrency: 2,
       totalTimeoutMs: 900000,
+      maxClusters: 20,
     });
   });
 
@@ -195,6 +196,7 @@ describe("loadConfig", () => {
         CLUSTER_MAX_CHARS: "2000",
         CLUSTER_CONCURRENCY: "3",
         REVIEW_TOTAL_TIMEOUT_MS: "60000",
+        LARGE_REVIEW_MAX_CLUSTERS: "12",
       }).largeReview,
     ).toEqual({
       singlePassMaxChars: 1000,
@@ -202,6 +204,7 @@ describe("loadConfig", () => {
       clusterMaxChars: 2000,
       clusterConcurrency: 3,
       totalTimeoutMs: 60000,
+      maxClusters: 12,
     });
   });
 

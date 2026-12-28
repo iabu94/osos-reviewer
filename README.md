@@ -263,6 +263,7 @@ The diff is first triaged: noise (lockfiles, snapshots, `*.d.ts`, minified/gener
 | `CLUSTER_MAX_CHARS` | `40000` | Max diff chars per cluster (larger files are truncated at hunk boundaries) |
 | `CLUSTER_CONCURRENCY` | `2` | Cluster Claude calls run in parallel |
 | `REVIEW_TOTAL_TIMEOUT_MS` | `900000` | Overall deadline; clusters not started by then are reported as not reviewed |
+| `LARGE_REVIEW_MAX_CLUSTERS` | `20` | Safety cap; a clustered review that would need more clusters fails before any Claude call (e.g. huge branch-sync PRs) |
 
 ## Microsoft Teams webhook
 

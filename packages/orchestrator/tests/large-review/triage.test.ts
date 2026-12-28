@@ -4,6 +4,7 @@ import {
   splitDiffByFile,
   triageDiff,
   truncateAtHunks,
+  excludedFilesManifestLines,
 } from "../../src/large-review/triage.js";
 
 const fixture = [
@@ -176,5 +177,55 @@ describe("truncateAtHunks", () => {
     expect(r.truncated).toBe(true);
     expect(r.diff).toBe(header + "@@ -1,5 +1,5 @@\n-aaaa\n" + marker);
     expect(r.diff.length).toBeLessThanOrEqual(cap);
+  });
+});
+
+describe("excludedFilesManifestLines", () => {
+  it("returns nothing when no files were excluded", () => {
+    expect(excludedFilesManifestLines([])).toEqual([]);
+  });
+
+  it("lists excluded migrations grouped by reason and says they are part of the PR", () => {
+    const lines = excludedFilesManifestLines([
+      { path: "src/DbMigrator/Migrations/20261228_AddPmo.cs", reason: "database migration" },
+      { path: "src/DbMigrator/Migrations/20261228_AddPmo.Designer.cs", reason: "generated designer code" },
+      { path: "package-lock.json", reason: "lockfile" },
+    ]);
+    const text = lines.join("\n");
+    expect(text).toContain("ARE part of this pull request");
+    expect(text).toContain("Do NOT report them as missing");
+    expect(text).toContain("database migration (1): src/DbMigrator/Migrations/20261228_AddPmo.cs");
+    expect(text).toContain("generated designer code (1): src/DbMigrator/Migrations/20261228_AddPmo.Designer.cs");
+    expect(text).toContain("lockfile (1): package-lock.json");
+  });
+
+  it("caps long groups and reports how many more were omitted", () => {
+    const excluded = Array.from({ length: 30 }, (_, i) => ({ path: "Migrations/M" + i + ".cs", reason: "database migration" }));
+    const text = excludedFilesManifestLines(excluded).join("\n");
+    expect(text).toContain("database migration (30): Migrations/M0.cs");
+    expect(text).toContain("Migrations/M24.cs, and 5 more");
+    expect(text).not.toContain("Migrations/M25.cs");
+  });
+
+  it("triage of a PR with a migration excludes it but the manifest keeps it visible", () => {
+    const diff = [
+      "diff --git a/src/Domain/Pmo.cs b/src/Domain/Pmo.cs",
+      "--- a/src/Domain/Pmo.cs",
+      "+++ b/src/Domain/Pmo.cs",
+      "@@ -1 +1 @@",
+      "-a",
+      "+b",
+      "diff --git a/src/DbMigrator/Migrations/20261228_AddPmo.cs b/src/DbMigrator/Migrations/20261228_AddPmo.cs",
+      "new file mode 100644",
+      "--- /dev/null",
+      "+++ b/src/DbMigrator/Migrations/20261228_AddPmo.cs",
+      "@@ -0,0 +1 @@",
+      "+migrationBuilder.AddColumn();",
+      "",
+    ].join("\n");
+    const t = triageDiff(diff);
+    expect(t.reviewable.map((f) => f.path)).toEqual(["src/Domain/Pmo.cs"]);
+    expect(t.excluded).toEqual([{ path: "src/DbMigrator/Migrations/20261228_AddPmo.cs", reason: "database migration" }]);
+    expect(excludedFilesManifestLines(t.excluded).join("\n")).toContain("src/DbMigrator/Migrations/20261228_AddPmo.cs");
   });
 });

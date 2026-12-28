@@ -584,7 +584,12 @@ describe("runReview", () => {
     expect(prompts).toHaveLength(3);
     const clusterPrompts = prompts.filter((p) => p.includes("BEGIN PRE-SUPPLIED CONTEXT"));
     expect(clusterPrompts).toHaveLength(2);
-    expect(clusterPrompts.join("\n")).not.toContain("package-lock.json");
+    // The excluded lockfile is named only in the manifest (it is part of the PR), never in the cluster diff.
+    for (const p of clusterPrompts) {
+      expect(p).toContain("lockfile (1): package-lock.json");
+      const diffPart = p.slice(p.indexOf("--- BEGIN FOCUSED DIFF ---"));
+      expect(diffPart).not.toContain("package-lock.json");
+    }
     expect(result.claudeStdout).toBeUndefined();
     expect(result.report?.findings).toHaveLength(1);
     expect(result.report?.findings[0]?.category).toBe("integration");

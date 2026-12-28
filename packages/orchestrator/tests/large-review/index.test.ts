@@ -12,7 +12,7 @@ const successFinding = JSON.parse(
   readFileSync(fileURLToPath(new URL("../../fixtures/claude/success-finding.json", import.meta.url)), "utf8"),
 ) as Record<string, unknown>;
 
-const cfg = { singlePassMaxChars: 100, singlePassMaxFiles: 3, clusterMaxChars: 40000, clusterConcurrency: 2, totalTimeoutMs: 900000 };
+const cfg = { singlePassMaxChars: 100, singlePassMaxFiles: 3, clusterMaxChars: 40000, clusterConcurrency: 2, totalTimeoutMs: 900000, maxClusters: 20 };
 
 function file(path: string, chars = 50): FileDiff {
   const diff = `diff --git a/${path} b/${path}\n+${"x".repeat(Math.max(0, chars - 30))}`;
@@ -235,5 +235,51 @@ describe("reviewLarge", () => {
     });
     const lines = logs.filter((l) => l.startsWith("large-review: tokens"));
     expect(lines).toEqual(["large-review: tokens in=300 out=30 cost=0.0300 cacheRead=12 cacheCreate=3"]);
+  });
+});
+
+describe("reviewLarge cluster cap", () => {
+  it("fails before any Claude call when the cluster count exceeds maxClusters", async () => {
+    const runClaude = vi.fn(async () => ok(successFinding));
+    const { input, logs } = baseInput(runClaude, triage30(), mkConfig({ maxClusters: 2 }));
+    const r = await reviewLarge(input);
+    expect(runClaude).not.toHaveBeenCalled();
+    expect(r.status).toBe("failed");
+    if (r.status !== "failed") return;
+    expect(r.error.code).toBe("large_review_cluster_limit");
+    expect(r.error.message).toContain("split into 3 clusters");
+    expect(r.error.message).toContain("LARGE_REVIEW_MAX_CLUSTERS limit of 2");
+    expect(r.coverage?.totalClusters).toBe(3);
+    expect(r.coverage?.reviewedClusters).toBe(0);
+    expect(r.coverage?.unreviewedFiles).toHaveLength(30);
+    expect(logs.some((l) => l.includes("Clustered review skipped"))).toBe(true);
+  });
+
+  it("reviews normally when the cluster count equals maxClusters", async () => {
+    const runClaude = vi.fn(async ({ prompt }: { prompt: string }) => {
+      const name = clusterOf(prompt);
+      if (name) return ok(envelopeFor(name));
+      return ok({ ...successFinding, structured_output: { summary: "merged", findings: [] } });
+    });
+    const { input } = baseInput(runClaude, triage30(), mkConfig({ maxClusters: 3 }));
+    const r = await reviewLarge(input);
+    expect(r.status).toBe("completed");
+    expect(runClaude).toHaveBeenCalledTimes(4);
+  });
+
+  it("passes the excluded-file manifest into cluster prompts", async () => {
+    const prompts: string[] = [];
+    const runClaude = vi.fn(async ({ prompt }: { prompt: string }) => {
+      prompts.push(prompt);
+      const name = clusterOf(prompt);
+      if (name) return ok(envelopeFor(name));
+      return ok({ ...successFinding, structured_output: { summary: "merged", findings: [] } });
+    });
+    const triage = { ...triage30(), excluded: [{ path: "src/Migrations/20261228_X.cs", reason: "database migration" }] };
+    const { input } = baseInput(runClaude, triage);
+    await reviewLarge(input);
+    const clusterPrompts = prompts.filter((p) => clusterOf(p) !== null);
+    expect(clusterPrompts.length).toBe(3);
+    for (const p of clusterPrompts) expect(p).toContain("database migration (1): src/Migrations/20261228_X.cs");
   });
 });

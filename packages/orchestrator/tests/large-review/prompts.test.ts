@@ -113,3 +113,59 @@ describe("buildMergePrompt", () => {
     expect(prompt).not.toContain(NO_FINDINGS_SUMMARY);
   });
 });
+
+describe("large-review prompts: excluded-file manifest and verification", () => {
+  const excluded = [
+    { path: "src/DbMigrator/Migrations/20261228_AddPmo.cs", reason: "database migration" },
+    { path: "src/DbMigrator/Migrations/ModelSnapshot.Designer.cs", reason: "generated designer code" },
+  ];
+  const a = mkCluster("a");
+  const clusterPrompt = (excludedFiles?: typeof excluded) =>
+    buildClusterPrompt({
+      request,
+      metadata,
+      cluster: a,
+      contextPack: "## CTX-PACK",
+      clusterNames: [a.name],
+      primaryWorktree: "/p",
+      backendRepoIds: ["be"],
+      frontendRepoIds: ["fe"],
+      excludedFiles,
+    });
+
+  it("cluster prompt lists excluded migrations as part of the PR", () => {
+    const prompt = clusterPrompt(excluded);
+    expect(prompt).toContain("ARE part of this pull request");
+    expect(prompt).toContain("Do NOT report them as missing");
+    expect(prompt).toContain("database migration (1): src/DbMigrator/Migrations/20261228_AddPmo.cs");
+    expect(prompt).toContain("generated designer code (1): src/DbMigrator/Migrations/ModelSnapshot.Designer.cs");
+    expect(prompt.indexOf("Migrations/20261228_AddPmo.cs")).toBeLessThan(prompt.indexOf("--- BEGIN FOCUSED DIFF ---"));
+  });
+
+  it("cluster prompt omits the manifest when nothing was excluded", () => {
+    expect(clusterPrompt()).not.toContain("PR files omitted from the diff below");
+  });
+
+  it("cluster prompt asks for CRITICAL/HIGH verification", () => {
+    expect(clusterPrompt()).toContain("Before reporting any CRITICAL or HIGH finding, verify the claimed behavior");
+  });
+
+  const coverage: CoverageInfo = {
+    totalClusters: 2,
+    reviewedClusters: 2,
+    unreviewedFiles: [],
+    excluded,
+    truncatedFiles: [],
+  };
+  const outcomes: ClusterOutcome[] = [
+    { cluster: mkCluster("a"), status: "reviewed", report: { summary: "s", findings: [mkFinding()] } },
+    { cluster: mkCluster("b"), status: "reviewed", report: { summary: "s", findings: [] } },
+  ];
+
+  it("merge prompt lists excluded migrations from coverage and asks for verification", () => {
+    const prompt = buildMergePrompt({ request, metadata, outcomes, coverage });
+    expect(prompt).toContain("database migration (1): src/DbMigrator/Migrations/20261228_AddPmo.cs");
+    expect(prompt).toContain("ARE part of this pull request");
+    expect(prompt).toContain("Before reporting any CRITICAL or HIGH finding, verify the claimed behavior");
+  });
+});
