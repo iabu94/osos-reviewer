@@ -323,9 +323,21 @@ describe("jiraContext", () => {
     expect(badNums.timeoutMs).toBe(8000);
     expect(badNums.maxChars).toBe(8000);
   });
-  it("honors JIRA_TIMEOUT_MS and JIRA_MAX_CHARS", () => {
-    const j = loadConfig({ ...baseEnv, ...creds, JIRA_TIMEOUT_MS: "3000", JIRA_MAX_CHARS: "2000" }).jiraContext!;
+  it("honors JIRA_TIMEOUT_MS, JIRA_MAX_CHARS, and JIRA_PROJECT_KEYS", () => {
+    const j = loadConfig({
+      ...baseEnv,
+      ...creds,
+      JIRA_TIMEOUT_MS: "3000",
+      JIRA_MAX_CHARS: "2000",
+      JIRA_PROJECT_KEYS: " fsc, CM , ootb, FSC ",
+    }).jiraContext!;
     expect(j.timeoutMs).toBe(3000);
     expect(j.maxChars).toBe(2000);
+    expect(j.projectKeys).toEqual(["FSC", "CM", "OOTB"]);
+  });
+
+  it("defaults skipBranchSyncPrs to true and honors SKIP_BRANCH_SYNC_PRS=false", () => {
+    expect(loadConfig(baseEnv).skipBranchSyncPrs).toBe(true);
+    expect(loadConfig({ ...baseEnv, SKIP_BRANCH_SYNC_PRS: "false" }).skipBranchSyncPrs).toBe(false);
   });
 });

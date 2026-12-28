@@ -72,6 +72,8 @@ export interface JiraContextConfig {
   timeoutMs: number;
   maxChars: number;
   maxTickets: number;
+  /** Optional allowlist of uppercase Jira project keys (e.g. ["FSC", "CM"]). */
+  projectKeys?: string[];
 }
 
 export interface AppConfig {
@@ -104,6 +106,8 @@ export interface AppConfig {
   githubReviewMinActionableSeverity?: FindingSeverity;
   /** Scope stacked PRs to commits on top of their closest open parent PR (default true). */
   stackedPrScoping: boolean;
+  /** Skip branch-sync / promotion chore PRs in GitHub webhooks (default true). */
+  skipBranchSyncPrs: boolean;
   /** Optional Jira story context for reviews. Absent means not configured. */
   jiraContext?: JiraContextConfig;
   maxConcurrentReviews: number;

@@ -4,6 +4,7 @@ import {
   ORP_REVIEW_LABELS,
 } from "./github-review.js";
 import type { ReviewLogger } from "./log.js";
+import { detectBranchSyncPr } from "./branch-sync.js";
 
 export type GithubWebhookWorker = {
   enqueue(input: {
@@ -34,6 +35,8 @@ export type HandleGithubWebhookOpts = {
   repos: Array<Pick<RepoConfig, "githubRepo">>;
   worker: GithubWebhookWorker;
   logger?: Pick<ReviewLogger, "info" | "warn" | "error">;
+  /** Skip branch-sync / promotion chore PRs (default true). */
+  skipBranchSyncPrs?: boolean;
 };
 
 const SIGNATURE_PREFIX = "sha256=";
@@ -186,9 +189,33 @@ export async function handleGithubWebhook(
     }
 
     const head = isRecord(pr.head) ? pr.head : {};
+    const base = isRecord(pr.base) ? pr.base : {};
     const headSha = typeof head.sha === "string" ? head.sha : "";
     if (!headSha) {
       return ignored("invalid_payload");
+    }
+    const headRef = typeof head.ref === "string" ? head.ref : "";
+    const baseRef = typeof base.ref === "string" ? base.ref : "";
+    const title = typeof pr.title === "string" ? pr.title : "";
+
+    if (opts.skipBranchSyncPrs !== false) {
+      const syncCheck = detectBranchSyncPr({ headRef, baseRef, title });
+      if (syncCheck.isSync) {
+        logger.info("github webhook ignored: branch sync/promotion PR", {
+          delivery,
+          repository: fullName,
+          number,
+          headRef,
+          baseRef,
+          title,
+          matchReason: syncCheck.reason,
+        });
+        return ignored("branch_sync_pr", {
+          headRef,
+          baseRef,
+          matchReason: syncCheck.reason,
+        });
+      }
     }
 
     const prUrl =

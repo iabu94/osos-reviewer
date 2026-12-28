@@ -100,6 +100,31 @@ describe("extractJiraKeys", () => {
   it("returns empty when nothing is referenced", () => {
     expect(extractJiraKeys({ title: "chore: cleanup", headRef: "chore/cleanup" })).toEqual([]);
   });
+
+  it("ignores branch/template non-ticket tokens like SPRINT-17 and MAIN-1 without consuming the 4-ticket cap", () => {
+    const keys = extractJiraKeys({
+      title: "feat(CRM): Seed CRM audit fields [CM-10055]",
+      headRef: "develop/edm/sprint-17/order-fulfillment/ShaimaAlariemi/FSC-2394/sales-order-line-items",
+      body: [
+        "Used [barrels](https://basarat.gitbook.io/typescript/main-1/barrel) for directives.",
+        "See https://gearsjira.atlassian.net/browse/OOTB-19087 and TM-14617 and OBPP-18058.",
+      ].join("\n"),
+    });
+    expect(keys).toEqual(["CM-10055", "FSC-2394", "OOTB-19087", "TM-14617"]);
+  });
+
+  it("filters by optional Jira project key allowlist before applying maxTickets", () => {
+    const keys = extractJiraKeys(
+      {
+        title: "[NOISE-1] [NOISE-2] [NOISE-3] [NOISE-4] [FSC-4438]",
+        headRef: "develop/sprint-17/CM-10055",
+        body: "Also OOTB-19087, TM-14617, OBPP-18058, OTHER-99",
+      },
+      4,
+      ["fsc", "CM", "OOTB", "TM", "OBPP"],
+    );
+    expect(keys).toEqual(["FSC-4438", "CM-10055", "OOTB-19087", "TM-14617"]);
+  });
 });
 
 describe("adfToText", () => {

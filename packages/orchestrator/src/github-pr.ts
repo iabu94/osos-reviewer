@@ -13,6 +13,8 @@ export type GithubPullDetails = {
   filePaths: string[];
   /** PR description (may reference Jira tickets); empty when absent. */
   body: string;
+  /** GitHub login of the PR author, when available. */
+  author?: string;
 };
 
 function githubHeaders(token: string): HeadersInit {
@@ -40,6 +42,7 @@ export async function fetchGithubPullDetails(
   const pullJson = (await pullRes.json()) as {
     title?: string;
     body?: string | null;
+    user?: { login?: string | null } | null;
     head: { ref: string; sha: string };
     base: { ref: string };
   };
@@ -84,6 +87,7 @@ export async function fetchGithubPullDetails(
     baseRef: pullJson.base.ref,
     filePaths,
     body: typeof pullJson.body === "string" ? pullJson.body : "",
+    author: typeof pullJson.user?.login === "string" ? pullJson.user.login : undefined,
   };
 }
 
@@ -98,6 +102,7 @@ export async function resolvePrBranchesViaGithub(
     headRef: details.headRef,
     title: details.title,
     body: details.body,
+    author: details.author,
   };
 }
 
@@ -156,6 +161,8 @@ export async function listCompanionPulls(
     number: number;
     title?: string | null;
     state?: string;
+    draft?: boolean;
+    user?: { login?: string | null } | null;
     merged_at?: string | null;
     updated_at?: string;
     head?: { ref?: string };
@@ -167,6 +174,8 @@ export async function listCompanionPulls(
       number: p.number,
       title: typeof p.title === "string" ? p.title : "",
       state: p.state ?? "",
+      ...(p.draft === true ? { draft: true } : {}),
+      ...(typeof p.user?.login === "string" ? { author: p.user.login } : {}),
       mergedAt: p.merged_at ?? null,
       updatedAt: p.updated_at ?? "",
       headRef: p.head!.ref!,

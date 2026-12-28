@@ -13,9 +13,96 @@ export type CompanionPull = {
   updatedAt: string;
   headRef: string;
   baseRef: string;
+  /** True when the PR is a draft. Draft PRs are still valid companion context. */
+  draft?: boolean;
+  /** GitHub login of the PR author, when available. */
+  author?: string;
 };
 
 const DEFAULT_TICKET_SOURCE = "[A-Z]+-\\d+";
+
+/**
+ * Prefixes that appear in branch names (e.g. `sprint-17`, `v-14`, `main-1`)
+ * and must not be treated as shared Jira/epic keys during heuristic matching.
+ */
+const NON_TICKET_BRANCH_PREFIXES = new Set([
+  "SPRINT",
+  "V",
+  "VER",
+  "VERSION",
+  "MAIN",
+  "MASTER",
+  "DEV",
+  "DEVELOP",
+  "FEATURE",
+  "RELEASE",
+  "HOTFIX",
+  "BUGFIX",
+  "STAGE",
+  "STAGING",
+  "RC",
+  "BUILD",
+  "PR",
+  "MR",
+  "PHASE",
+  "STEP",
+  "PART",
+  "LEVEL",
+]);
+
+const GENERIC_LEAF_NAMES = new Set([
+  "main",
+  "master",
+  "develop",
+  "dev",
+  "feature",
+  "fix",
+  "bugfix",
+  "hotfix",
+  "update",
+  "changes",
+  "migration",
+  "migrations",
+  "qa",
+  "staging",
+  "release",
+]);
+
+const ROLE_TOKENS = new Set([
+  "fe",
+  "be",
+  "ui",
+  "api",
+  "frontend",
+  "backend",
+]);
+
+const TITLE_STOP_WORDS = new Set([
+  "the",
+  "and",
+  "for",
+  "with",
+  "from",
+  "into",
+  "that",
+  "this",
+  "add",
+  "added",
+  "adding",
+  "fix",
+  "fixed",
+  "fixing",
+  "update",
+  "updated",
+  "updating",
+  "feat",
+  "chore",
+  "refactor",
+  "changes",
+  "change",
+]);
+
+const HEURISTIC_MIN_SCORE = 45;
 
 function escapeRegExp(text: string): string {
   return text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -141,17 +228,167 @@ function ticketBranches(branches: string[], ticketIds: string[]): string[] {
 }
 
 type PullMatch = { pull: CompanionPull; branch: string };
+type ScoredPullMatch = PullMatch & { score: number };
 
 function updatedDesc(a: CompanionPull, b: CompanionPull): number {
   return Date.parse(b.updatedAt) - Date.parse(a.updatedAt) || b.number - a.number;
 }
 
 /**
+ * Normalizes a branch name for FE/BE companion comparison by lowercasing,
+ * stripping `origin/`, dropping standalone role segments (`/fe/`, `/be/`, ...),
+ * and stripping trailing role suffixes (`-fe`, `-be`, `_frontend`, ...).
+ */
+export function normalizeBranchForCompanion(ref: string): string {
+  const stripped = ref.trim().replace(/^origin\//i, "").toLowerCase();
+  const segments = stripped
+    .split("/")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .filter((s) => !ROLE_TOKENS.has(s))
+    .map((s) =>
+      s.replace(/[-_](?:fe|be|ui|api|frontend|backend)$/i, ""),
+    )
+    .filter(Boolean);
+  return segments.join("/");
+}
+
+function branchLeaf(normalizedBranch: string): string {
+  const parts = normalizedBranch.split("/").filter(Boolean);
+  return parts[parts.length - 1] ?? "";
+}
+
+function tokenizeLeaf(leaf: string): Set<string> {
+  const expanded = leaf.replace(/([a-z])([A-Z])/g, "$1-$2").toLowerCase();
+  const tokens = expanded
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 2 && !ROLE_TOKENS.has(t));
+  return new Set(tokens);
+}
+
+function tokenizeTitle(title: string): Set<string> {
+  const cleaned = title
+    .replace(/^[a-z]+(?:\([^)]*\))?!?:\s*/i, "")
+    .replace(/\[[A-Za-z][A-Za-z0-9]+-\d+\]/g, " ")
+    .toLowerCase();
+  const tokens = cleaned
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 3 && !TITLE_STOP_WORDS.has(t));
+  return new Set(tokens);
+}
+
+function jaccard(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  let inter = 0;
+  for (const item of a) {
+    if (b.has(item)) inter++;
+  }
+  const union = a.size + b.size - inter;
+  return union === 0 ? 0 : inter / union;
+}
+
+function extractBranchEpicKeys(headRef: string, pattern: RegExp): string[] {
+  return extractTicketIds(headRef, pattern).filter((id) => {
+    const dash = id.lastIndexOf("-");
+    const prefix = dash > 0 ? id.slice(0, dash) : id;
+    return !NON_TICKET_BRANCH_PREFIXES.has(prefix);
+  });
+}
+
+function scoreHeuristicCandidate(input: {
+  primaryHeadRef?: string;
+  primaryTitle?: string;
+  primaryAuthor?: string;
+  primaryBaseRef?: string;
+  pull: CompanionPull;
+  pattern: RegExp;
+}): { score: number; hasContentSignal: boolean } {
+  let score = 0;
+  let hasContentSignal = false;
+
+  if (input.primaryHeadRef) {
+    const normPrimary = normalizeBranchForCompanion(input.primaryHeadRef);
+    const normCandidate = normalizeBranchForCompanion(input.pull.headRef);
+    if (normPrimary && normPrimary === normCandidate) {
+      score += 60;
+      hasContentSignal = true;
+    } else {
+      const leafA = branchLeaf(normPrimary);
+      const leafB = branchLeaf(normCandidate);
+      if (
+        leafA &&
+        leafA === leafB &&
+        leafA.length >= 6 &&
+        !GENERIC_LEAF_NAMES.has(leafA)
+      ) {
+        score += 35;
+        hasContentSignal = true;
+      } else {
+        const tokA = tokenizeLeaf(leafA);
+        const tokB = tokenizeLeaf(leafB);
+        if (tokA.size >= 2 && tokB.size >= 2) {
+          const sim = jaccard(tokA, tokB);
+          if (sim >= 0.5) {
+            score += Math.round(sim * 25);
+            hasContentSignal = true;
+          }
+        }
+      }
+    }
+
+    const primaryBranchKeys = extractBranchEpicKeys(
+      input.primaryHeadRef,
+      input.pattern,
+    );
+    if (primaryBranchKeys.length > 0) {
+      const candidateBranchKeys = new Set(
+        extractBranchEpicKeys(input.pull.headRef, input.pattern),
+      );
+      if (primaryBranchKeys.some((k) => candidateBranchKeys.has(k))) {
+        score += 15;
+      }
+    }
+  }
+
+  if (input.primaryTitle && input.pull.title) {
+    const titleA = tokenizeTitle(input.primaryTitle);
+    const titleB = tokenizeTitle(input.pull.title);
+    if (titleA.size >= 2 && titleB.size >= 2) {
+      const sim = jaccard(titleA, titleB);
+      if (sim >= 0.75) {
+        score += 35;
+        hasContentSignal = true;
+      } else if (sim >= 0.5) {
+        score += 25;
+        hasContentSignal = true;
+      } else if (sim >= 0.35) {
+        score += 15;
+        hasContentSignal = true;
+      }
+    }
+  }
+
+  if (
+    input.primaryAuthor &&
+    input.pull.author &&
+    input.primaryAuthor.toLowerCase() === input.pull.author.toLowerCase()
+  ) {
+    score += 15;
+  }
+
+  if (input.primaryBaseRef && input.pull.baseRef === input.primaryBaseRef) {
+    score += 5;
+  }
+
+  return { score, hasContentSignal };
+}
+
+/**
  * Companion PRs (other than `excludeNumber`) whose title or head ref carries
  * one of the ticket ids, split into open and merged. Closed-unmerged PRs are
  * ignored, as are PRs whose candidate branch is missing from `origin`.
- * Open PRs use `head.ref`; merged PRs use `base.ref` (merged head branches
- * are usually deleted).
+ * Open PRs (including drafts) use `head.ref`; merged PRs use `base.ref`
+ * (merged head branches are usually deleted).
  */
 function matchCompanionPulls(input: {
   pulls: CompanionPull[];
@@ -189,7 +426,68 @@ function matchCompanionPulls(input: {
   return { open, merged };
 }
 
-/** Same base branch as the primary PR first, then most recently updated. */
+/**
+ * Fallback heuristic companion PR matching for FE/BE pairs with different Jira
+ * ticket keys (e.g. separate FE/BE stories under the same epic). Requires both
+ * a content signal (branch or title similarity) and a minimum score so sharing
+ * only an epic key or author never pairs unrelated PRs.
+ */
+function matchHeuristicCompanionPulls(input: {
+  pulls: CompanionPull[];
+  branches: string[];
+  primaryHeadRef?: string;
+  primaryTitle?: string;
+  primaryAuthor?: string;
+  primaryBaseRef?: string;
+  pattern: RegExp;
+  excludeNumber?: number;
+}): { open: ScoredPullMatch[]; merged: ScoredPullMatch[] } {
+  if (!input.primaryHeadRef && !input.primaryTitle) {
+    return { open: [], merged: [] };
+  }
+  const refs = new Set(remoteRefs(input.branches));
+  const open: ScoredPullMatch[] = [];
+  const merged: ScoredPullMatch[] = [];
+
+  for (const pull of input.pulls) {
+    if (pull.number === input.excludeNumber) {
+      continue;
+    }
+    let branch: string | null = null;
+    let bucket: ScoredPullMatch[] | null = null;
+    if (pull.mergedAt !== null) {
+      const candidate = toRemoteRef(pull.baseRef);
+      if (refs.has(candidate)) {
+        branch = candidate;
+        bucket = merged;
+      }
+    } else if (pull.state === "open") {
+      const candidate = toRemoteRef(pull.headRef);
+      if (refs.has(candidate)) {
+        branch = candidate;
+        bucket = open;
+      }
+    }
+    if (!branch || !bucket) {
+      continue;
+    }
+
+    const { score, hasContentSignal } = scoreHeuristicCandidate({
+      primaryHeadRef: input.primaryHeadRef,
+      primaryTitle: input.primaryTitle,
+      primaryAuthor: input.primaryAuthor,
+      primaryBaseRef: input.primaryBaseRef,
+      pull,
+      pattern: input.pattern,
+    });
+    if (hasContentSignal && score >= HEURISTIC_MIN_SCORE) {
+      bucket.push({ pull, branch, score });
+    }
+  }
+  return { open, merged };
+}
+
+/** Same base branch as the primary PR first, then non-draft, then most recently updated. */
 function pickPull(matches: PullMatch[], primaryBaseRef?: string): {
   chosen: PullMatch;
   ambiguous: boolean;
@@ -202,9 +500,42 @@ function pickPull(matches: PullMatch[], primaryBaseRef?: string): {
         return aSame - bSame;
       }
     }
+    const aDraft = a.pull.draft ? 1 : 0;
+    const bDraft = b.pull.draft ? 1 : 0;
+    if (aDraft !== bDraft) {
+      return aDraft - bDraft;
+    }
     return updatedDesc(a.pull, b.pull);
   });
   return { chosen: sorted[0]!, ambiguous: matches.length > 1 };
+}
+
+/** Highest heuristic score first, then same base branch, non-draft, most recently updated. */
+function pickScoredPull(matches: ScoredPullMatch[], primaryBaseRef?: string): {
+  chosen: ScoredPullMatch;
+  ambiguous: boolean;
+} {
+  const sorted = [...matches].sort((a, b) => {
+    if (b.score !== a.score) {
+      return b.score - a.score;
+    }
+    if (primaryBaseRef) {
+      const aSame = a.pull.baseRef === primaryBaseRef ? 0 : 1;
+      const bSame = b.pull.baseRef === primaryBaseRef ? 0 : 1;
+      if (aSame !== bSame) {
+        return aSame - bSame;
+      }
+    }
+    const aDraft = a.pull.draft ? 1 : 0;
+    const bDraft = b.pull.draft ? 1 : 0;
+    if (aDraft !== bDraft) {
+      return aDraft - bDraft;
+    }
+    return updatedDesc(a.pull, b.pull);
+  });
+  const topScore = sorted[0]!.score;
+  const tiedAtTop = sorted.filter((m) => m.score === topScore).length > 1;
+  return { chosen: sorted[0]!, ambiguous: tiedAtTop };
 }
 
 export type ResolveCompanionInput = {
@@ -215,6 +546,12 @@ export type ResolveCompanionInput = {
   /** Companion PRs from GitHub; omitted when unavailable. */
   pulls?: CompanionPull[];
   ticketPattern?: RegExp;
+  /** Primary PR's head branch, used for heuristic companion matching. */
+  primaryHeadRef?: string;
+  /** Primary PR's title, used for heuristic companion matching. */
+  primaryTitle?: string;
+  /** Primary PR's author login, used for heuristic companion matching. */
+  primaryAuthor?: string;
   /** Primary PR's target branch, e.g. `feature/fleet/version/0.14.0`. */
   primaryBaseRef?: string;
   /** Companion repo's configured default base branch. */
@@ -237,10 +574,14 @@ function ticketIdsOf(input: {
 
 /**
  * Companion branch for one repo, in priority order:
- * 1. open companion PR head branch; existing `origin/*` branch carrying the
- *    ticket id; merged companion PR base branch;
- * 2. the primary PR's base branch, if the companion repo has it;
- * 3. the companion repo's default base branch, else `fallbackBranch`.
+ * 1. exact ticket-id match: open companion PR head branch (including drafts);
+ *    existing `origin/*` branch carrying the ticket id; merged companion PR
+ *    base branch;
+ * 2. heuristic companion PR match across different Jira keys (normalized branch
+ *    name, title similarity, shared branch epic key, same author): open PRs
+ *    first, then merged PRs;
+ * 3. the primary PR's base branch, if the companion repo has it;
+ * 4. the companion repo's default base branch, else `fallbackBranch`.
  * Never throws for a missing ticket.
  */
 export function resolveCompanionBranch(
@@ -248,9 +589,9 @@ export function resolveCompanionBranch(
 ): CompanionResolution {
   const ticketIds = ticketIdsOf(input);
   const refs = new Set(remoteRefs(input.branches));
+  const pattern = input.ticketPattern ?? new RegExp(DEFAULT_TICKET_SOURCE);
 
   if (ticketIds.length > 0) {
-    const pattern = input.ticketPattern ?? new RegExp(DEFAULT_TICKET_SOURCE);
     const { open, merged } = input.pulls
       ? matchCompanionPulls({
           pulls: input.pulls,
@@ -292,6 +633,41 @@ export function resolveCompanionBranch(
     }
   }
 
+  if (input.pulls && input.pulls.length > 0) {
+    const { open, merged } = matchHeuristicCompanionPulls({
+      pulls: input.pulls,
+      branches: input.branches,
+      primaryHeadRef: input.primaryHeadRef,
+      primaryTitle: input.primaryTitle,
+      primaryAuthor: input.primaryAuthor,
+      primaryBaseRef: input.primaryBaseRef,
+      pattern,
+      excludeNumber: input.excludePullNumber,
+    });
+
+    if (open.length > 0) {
+      const { chosen, ambiguous } = pickScoredPull(open, input.primaryBaseRef);
+      return {
+        branch: chosen.branch,
+        usedFallback: false,
+        reason: ambiguous
+          ? "companion_pr_heuristic_ambiguous"
+          : "companion_pr_heuristic_open",
+      };
+    }
+
+    if (merged.length > 0) {
+      const { chosen, ambiguous } = pickScoredPull(merged, input.primaryBaseRef);
+      return {
+        branch: chosen.branch,
+        usedFallback: false,
+        reason: ambiguous
+          ? "companion_pr_heuristic_ambiguous"
+          : "companion_pr_heuristic_merged_base",
+      };
+    }
+  }
+
   if (input.primaryBaseRef) {
     const sameBase = toRemoteRef(input.primaryBaseRef);
     if (refs.has(sameBase)) {
@@ -314,8 +690,8 @@ export function resolveCompanionBranch(
 }
 
 /**
- * Every candidate with a ticket-specific branch (companion PR or ticket
- * branch); when none has one, the first candidate's fallback resolution.
+ * Every candidate with a ticket-specific or heuristically matched companion
+ * branch; when none has one, the first candidate's fallback resolution.
  */
 export function selectCompanions<T>(
   input: Omit<ResolveCompanionInput, "branches" | "defaultBaseBranch" | "pulls" | "excludePullNumber"> & {

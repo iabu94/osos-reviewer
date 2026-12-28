@@ -265,4 +265,68 @@ describe("handleGithubWebhook", () => {
       githubReviewIdempotencyKey("https://github.com/A/B/pull/1", "sha1"),
     );
   });
+
+  it("ignores branch-sync / promotion PRs by default and logs the skip", async () => {
+    const info = vi.fn();
+    const payload = {
+      action: "opened",
+      number: 16585,
+      pull_request: {
+        number: 16585,
+        draft: false,
+        title: "chore(UI): Shipping FSC feature changes to FSC qa [FSC-00001]",
+        html_url: "https://github.com/pbsgears/ososerp/pull/16585",
+        labels: [],
+        head: { sha: "deadbeef", ref: "fsc/v14/feature" },
+        base: { ref: "fsc/v14/qa" },
+      },
+      repository: { full_name: "pbsgears/ososerp" },
+    };
+    const body = Buffer.from(JSON.stringify(payload));
+    const { worker, calls } = fakeWorker();
+    const result = await handleGithubWebhook(
+      { headers: { signature: sign(body), event: "pull_request", delivery: "d-sync" }, rawBody: body },
+      { secret, repos, worker, logger: { info, warn() {}, error() {} } },
+    );
+    expect(result).toEqual({
+      status: 200,
+      body: {
+        status: "ignored",
+        reason: "branch_sync_pr",
+        headRef: "fsc/v14/feature",
+        baseRef: "fsc/v14/qa",
+        matchReason: "long_lived_branch_to_branch",
+      },
+    });
+    expect(calls).toHaveLength(0);
+    expect(info).toHaveBeenCalledWith(
+      "github webhook ignored: branch sync/promotion PR",
+      expect.objectContaining({ number: 16585, matchReason: "long_lived_branch_to_branch" }),
+    );
+  });
+
+  it("reviews branch-sync PRs when skipBranchSyncPrs is false", async () => {
+    const payload = {
+      action: "opened",
+      number: 16585,
+      pull_request: {
+        number: 16585,
+        draft: false,
+        title: "chore(UI): Shipping FSC feature changes to FSC qa [FSC-00001]",
+        html_url: "https://github.com/pbsgears/ososerp/pull/16585",
+        labels: [],
+        head: { sha: "deadbeef", ref: "fsc/v14/feature" },
+        base: { ref: "fsc/v14/qa" },
+      },
+      repository: { full_name: "pbsgears/ososerp" },
+    };
+    const body = Buffer.from(JSON.stringify(payload));
+    const { worker, calls } = fakeWorker();
+    const result = await handleGithubWebhook(
+      { headers: { signature: sign(body), event: "pull_request" }, rawBody: body },
+      { secret, repos, worker, skipBranchSyncPrs: false },
+    );
+    expect(result.status).toBe(202);
+    expect(calls).toHaveLength(1);
+  });
 });

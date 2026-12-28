@@ -103,6 +103,7 @@ curl -s http://localhost:11434/v1/embeddings \
 | `CLAUDE_CLI_PATH` | `claude` — host binary; authenticate with Pro (`claude auth login`), leave `ANTHROPIC_API_KEY` unset |
 | `COMPANION_FALLBACK_BRANCH` | `origin/develop` |
 | `STACKED_PR_SCOPING` | `true` (set `false` to always diff against the PR base branch) |
+| `SKIP_BRANCH_SYNC_PRS` | `true` (set `false` to review branch-sync / promotion chore PRs in `POST /github-hook`) |
 | `REVIEW_TIMEOUT_MS` | `120000` |
 | `REQUIRE_DB` | `false` — set `true` for PR delta indexing during reviews |
 | `KNOWLEDGE_BASE_PATH` | `knowledge-base` (relative to repo root) |
@@ -128,6 +129,7 @@ curl -s http://localhost:11434/v1/embeddings \
 | `JIRA_CONTEXT_ENABLED` | enabled when `JIRA_BASE_URL`, `JIRA_EMAIL` and `JIRA_API_TOKEN` are all set; set `false` to disable |
 | `JIRA_TIMEOUT_MS` | `8000` — per-issue Jira request timeout |
 | `JIRA_MAX_CHARS` | `8000` — maximum size of the Jira context block injected into review prompts |
+| `JIRA_PROJECT_KEYS` | optional — comma-separated allowlist of Jira project keys (e.g. `FSC,CM,OOTB,TM,OBPP`); when unset, all non-denied prefixes are allowed |
 
 ## Test & smoke
 
@@ -348,7 +350,7 @@ When a PR is stacked on another **open** PR in the same repo that targets the sa
 
 ## Jira story context (optional)
 
-When `JIRA_BASE_URL`, `JIRA_EMAIL` and `JIRA_API_TOKEN` are set (and `JIRA_CONTEXT_ENABLED` is not `false`), each review looks for Jira issue keys (for example `FSC-4238`, `OBPP-17371`) in the PR title, head branch, and PR description, in that order. Keys are deduplicated and at most 4 are used; technical look-alikes such as `UTF-8` or `SHA-256` and placeholder ids such as `XX-0000` are ignored.
+When `JIRA_BASE_URL`, `JIRA_EMAIL` and `JIRA_API_TOKEN` are set (and `JIRA_CONTEXT_ENABLED` is not `false`), each review looks for Jira issue keys (for example `FSC-4238`, `OBPP-17371`) in the PR title, head branch, and PR description, in that order. Keys are deduplicated and at most 4 are used; technical/branch look-alikes such as `UTF-8`, `SHA-256`, `SPRINT-17`, or `MAIN-1`, non-Jira URLs in the PR description, and placeholder ids such as `XX-0000` are ignored. Set `JIRA_PROJECT_KEYS` to restrict extraction to an explicit allowlist of project keys.
 
 Each key is fetched from Jira Cloud REST API v3 (`GET /rest/api/3/issue/<key>?fields=summary,description,issuetype,status,comment`) with Basic auth. The description and the latest comments (up to 5 per issue) are converted from Atlassian Document Format to plain text and added to the single-pass, cluster, and merge review prompts as a bounded "Jira story context" block (`JIRA_MAX_CHARS`). The prompt tells the reviewer to treat behavior explicitly requested by the story or decided in BA/team comments as an intentional product decision, while still flagging genuine bugs, security issues, and mismatches with those requirements. Jira text is treated as untrusted data.
 

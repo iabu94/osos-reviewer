@@ -539,3 +539,166 @@ describe("selectCompanions", () => {
     expect(selectCompanions({ ...base, candidates: [] })).toEqual([]);
   });
 });
+
+describe("heuristic companion PR matching across different Jira keys", () => {
+  const pull = (p: Partial<CompanionPull>): CompanionPull => ({
+    number: 1,
+    title: "",
+    state: "open",
+    draft: false,
+    mergedAt: null,
+    updatedAt: "2026-12-26T10:25:00Z",
+    headRef: "feature/x",
+    baseRef: "fsc/v14/sprint-17",
+    ...p,
+  });
+
+  it("pairs FE/BE PRs with different Jira keys when branch stem, epic, title, and author align (#7509 -> #16587 over merged #16586)", () => {
+    const r = resolveCompanionBranch({
+      ticketIds: ["FSC-4439"],
+      primaryHeadRef:
+        "develop/edm/sprint-17/order-fulfillment/ShaimaAlariemi/FSC-2394/sales-order-line-items-fe",
+      primaryTitle: "feat(Finance): Sales Order Add and Manage Line Items [FSC-4439]",
+      primaryAuthor: "ShaimaAlariemi",
+      primaryBaseRef: "fsc/v14/sprint-17",
+      defaultBaseBranch: "version/0.14.0",
+      fallbackBranch: "origin/version/0.14.0",
+      branches: [
+        "origin/version/0.14.0",
+        "origin/fsc/v14/sprint-17",
+        "origin/develop/edm/sprint-17/order-fulfillment/ShaimaAlariemi/FSC-2394/sales-order-line-items",
+      ],
+      pulls: [
+        pull({
+          number: 16586,
+          title:
+            "chore(Database): Order Fulfillment | Sales Order - Migration Update: Add Line Items and Payment Terms Tables [FSC-4435]",
+          state: "closed",
+          mergedAt: "2026-12-26T09:00:00Z",
+          headRef:
+            "develop/edm/sprint-17/order-fulfillment/ShaimaAlariemi/FSC-2394/sales-order-line-items-migration",
+          baseRef: "fsc/v14/sprint-17",
+          author: "ShaimaAlariemi",
+        }),
+        pull({
+          number: 16587,
+          title: "feat(Finance): Sales Order Add and Manage Line Items [FSC-4438]",
+          state: "open",
+          mergedAt: null,
+          headRef:
+            "develop/edm/sprint-17/order-fulfillment/ShaimaAlariemi/FSC-2394/sales-order-line-items",
+          baseRef: "fsc/v14/sprint-17",
+          author: "ShaimaAlariemi",
+        }),
+      ],
+    });
+    expect(r).toEqual({
+      branch:
+        "origin/develop/edm/sprint-17/order-fulfillment/ShaimaAlariemi/FSC-2394/sales-order-line-items",
+      usedFallback: false,
+      reason: "companion_pr_heuristic_open",
+    });
+  });
+
+  it("includes draft companion PRs across different Jira keys and different base branches (#7507 -> draft #16582)", () => {
+    const r = resolveCompanionBranch({
+      ticketIds: ["FSC-5100", "FSC-5098", "FSC-5076"],
+      primaryHeadRef:
+        "develop/edm/sprint-17/tax/ShaimaAlariemi/FSC-2824/tax-list-views-to-feature-fe",
+      primaryTitle:
+        "fix(EDM): Tax Authority, Tax Setup and Tax Jurisdiction List View - Edit, Favourite and export [FSC-5100] [FSC-5098] [FSC-5076]",
+      primaryAuthor: "ShaimaAlariemi",
+      primaryBaseRef: "fsc/v14/feature-pre-angular-update",
+      defaultBaseBranch: "version/0.14.0",
+      fallbackBranch: "origin/version/0.14.0",
+      branches: [
+        "origin/version/0.14.0",
+        "origin/fsc/v14/feature",
+        "origin/develop/edm/sprint-17/tax/ShaimaAlariemi/FSC-2824/tax-list-views-to-feature",
+      ],
+      pulls: [
+        pull({
+          number: 16582,
+          title:
+            "fix(EDM): Tax Authority, Tax Setup and Tax Jurisdiction List View - Jurisdictions count and export [FSC-5099] [FSC-5315] [FSC-5326]",
+          state: "open",
+          draft: true,
+          mergedAt: null,
+          headRef:
+            "develop/edm/sprint-17/tax/ShaimaAlariemi/FSC-2824/tax-list-views-to-feature",
+          baseRef: "fsc/v14/feature",
+          author: "ShaimaAlariemi",
+        }),
+      ],
+    });
+    expect(r).toEqual({
+      branch:
+        "origin/develop/edm/sprint-17/tax/ShaimaAlariemi/FSC-2824/tax-list-views-to-feature",
+      usedFallback: false,
+      reason: "companion_pr_heuristic_open",
+    });
+  });
+
+  it("does not pair unrelated PRs that only share an epic key, author, and base branch", () => {
+    const r = resolveCompanionBranch({
+      ticketIds: ["FSC-4439"],
+      primaryHeadRef:
+        "develop/edm/sprint-17/order-fulfillment/ShaimaAlariemi/FSC-2394/sales-order-line-items-fe",
+      primaryTitle: "feat(Finance): Sales Order Add and Manage Line Items [FSC-4439]",
+      primaryAuthor: "ShaimaAlariemi",
+      primaryBaseRef: "fsc/v14/sprint-17",
+      defaultBaseBranch: "version/0.14.0",
+      fallbackBranch: "origin/version/0.14.0",
+      branches: [
+        "origin/version/0.14.0",
+        "origin/fsc/v14/sprint-17",
+        "origin/develop/edm/sprint-17/order-fulfillment/ShaimaAlariemi/FSC-2394/delivery-note-printing",
+      ],
+      pulls: [
+        pull({
+          number: 16599,
+          title: "feat(Finance): Delivery Note PDF Export and Watermark [FSC-4490]",
+          state: "open",
+          headRef:
+            "develop/edm/sprint-17/order-fulfillment/ShaimaAlariemi/FSC-2394/delivery-note-printing",
+          baseRef: "fsc/v14/sprint-17",
+          author: "ShaimaAlariemi",
+        }),
+      ],
+    });
+    expect(r).toEqual({
+      branch: "origin/fsc/v14/sprint-17",
+      usedFallback: true,
+      reason: "same_base_branch",
+    });
+  });
+
+  it("still prefers exact ticket-key match over heuristic match", () => {
+    const r = resolveCompanionBranch({
+      ticketIds: ["FSC-4237"],
+      primaryHeadRef:
+        "develop/edm/sprint-17/FSC-4237/MahmoudAB/SupplierInvoiceExchangeRate",
+      primaryTitle: "feat(Finance): Supplier Item Invoice Exchange Rate [FSC-4237]",
+      primaryAuthor: "Mahmoud-OSOS",
+      primaryBaseRef: "fsc/v14/sprint-17",
+      fallbackBranch: "origin/version/0.14.0",
+      branches: [
+        "origin/fsc/v14/sprint-17",
+        "origin/develop/edm/sprint-17/FSC-4237/MahmoudAB/SupplierInvoiceExchangeRate",
+      ],
+      pulls: [
+        pull({
+          number: 16590,
+          title: "feat(EDM): Supplier Item Invoice Exchange Rate [FSC-4237]",
+          state: "open",
+          headRef:
+            "develop/edm/sprint-17/FSC-4237/MahmoudAB/SupplierInvoiceExchangeRate",
+          baseRef: "fsc/v14/sprint-17",
+          author: "Mahmoud-OSOS",
+        }),
+      ],
+    });
+    expect(r.reason).toBe("companion_pr_open");
+    expect(r.usedFallback).toBe(false);
+  });
+});

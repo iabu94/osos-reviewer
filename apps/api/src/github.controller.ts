@@ -3,6 +3,7 @@ import {
   Header,
   HttpCode,
   Inject,
+  Optional,
   Post,
   Req,
   Res,
@@ -17,6 +18,7 @@ import {
 import {
   GITHUB_WEBHOOK_REPOS,
   GITHUB_WEBHOOK_SECRET,
+  GITHUB_WEBHOOK_SKIP_BRANCH_SYNC,
   TEAMS_WEBHOOK_LOGGER,
   TEAMS_WEBHOOK_WORKER,
 } from "./review-tokens.js";
@@ -31,6 +33,9 @@ export class GithubController {
     private readonly worker: GithubWebhookWorker,
     @Inject(TEAMS_WEBHOOK_LOGGER)
     private readonly logger: ReviewLogger,
+    @Optional()
+    @Inject(GITHUB_WEBHOOK_SKIP_BRANCH_SYNC)
+    private readonly skipBranchSyncPrs = true,
   ) {}
 
   @Post("github-hook")
@@ -56,6 +61,7 @@ export class GithubController {
           repos: this.repos,
           worker: this.worker,
           logger: this.logger,
+          skipBranchSyncPrs: this.skipBranchSyncPrs,
         },
       );
     } catch (err) {
