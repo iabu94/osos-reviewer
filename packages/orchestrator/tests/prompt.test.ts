@@ -168,3 +168,76 @@ describe("buildReviewPrompt excluded-file manifest and verification", () => {
     expect(prompt).toContain("drop the finding");
   });
 });
+
+describe("frontend review checklist and acceptance-criteria coverage", () => {
+  const feMetadata: ReviewMetadata = { ...minimalMetadata, primaryRepoId: "fe" };
+  const jira = "--- BEGIN JIRA STORY CONTEXT ---\nAcceptance criteria:\n|AC-9|search|\n--- END JIRA STORY CONTEXT ---";
+
+  it("single-pass prompt includes the frontend checklist", () => {
+    const prompt = buildReviewPrompt({
+      request: { prUrl: "https://github.com/acme/fe/pull/1", reviewId: "rev1" },
+      metadata: feMetadata,
+      diff: "diff --git a/x b/x\n",
+      primaryWorktree: "/tmp/p",
+      backendRepoIds: ["be"],
+      frontendRepoIds: ["fe"],
+    });
+    expect(prompt).toContain("Frontend (Angular) checklist");
+    expect(prompt).toContain("matDatepickerParse");
+    expect(prompt).toContain("direct navigation");
+    expect(prompt).toContain("Prefill and validator compatibility");
+    expect(prompt).toContain("List filters and query formats");
+    expect(prompt).toContain("Initialization on direct navigation");
+    expect(prompt).toContain("State guards on edit and status transitions");
+    expect(prompt).not.toContain("Acceptance-criteria coverage:");
+  });
+
+  it("single-pass prompt asks for acceptance-criteria coverage when Jira context is present", () => {
+    const prompt = buildReviewPrompt({
+      request: { prUrl: "https://github.com/acme/fe/pull/1", reviewId: "rev1" },
+      metadata: feMetadata,
+      diff: "diff --git a/x b/x\n",
+      primaryWorktree: "/tmp/p",
+      backendRepoIds: ["be"],
+      frontendRepoIds: ["fe"],
+      jiraContext: jira,
+    });
+    expect(prompt).toContain("Acceptance-criteria coverage:");
+    expect(prompt).toContain("AC-9");
+  });
+});
+
+describe("worktree search guidance and checklist scoping in the single-pass prompt", () => {
+  const build = (metadata: ReviewMetadata) =>
+    buildReviewPrompt({
+      request: { prUrl: "https://github.com/acme/x/pull/1", reviewId: "rev1" },
+      metadata,
+      diff: "diff --git a/x b/x\n",
+      primaryWorktree: "/wt/rev/be",
+      backendRepoIds: ["be"],
+      frontendRepoIds: ["fe"],
+    });
+  const backendOnly: ReviewMetadata = { ...minimalMetadata, primaryRepoId: "be", companions: [] };
+  const backendWithFe: ReviewMetadata = {
+    ...minimalMetadata,
+    primaryRepoId: "be",
+    companions: [{ ...minimalMetadata.companions[0], repoId: "fe", worktreePath: "/wt/rev/fe" }],
+  };
+  const frontend: ReviewMetadata = { ...minimalMetadata, primaryRepoId: "fe", companions: [] };
+
+  it("tells the reviewer to search each worktree separately and never the parent folder", () => {
+    const prompt = build(backendWithFe);
+    expect(prompt).toContain("run Grep, Glob, and Read against each worktree path separately");
+    expect(prompt).toContain("Never pass the folder that contains these worktrees");
+    expect(prompt).toContain("repeat it once against each listed worktree path, including the companion worktree");
+  });
+
+  it("omits the Angular checklist for a pure backend review", () => {
+    expect(build(backendOnly)).not.toContain("Frontend (Angular) checklist");
+  });
+
+  it("includes the Angular checklist for frontend primaries and backend primaries with a frontend companion", () => {
+    expect(build(frontend)).toContain("Frontend (Angular) checklist");
+    expect(build(backendWithFe)).toContain("Frontend (Angular) checklist");
+  });
+});

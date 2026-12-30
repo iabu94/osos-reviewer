@@ -169,3 +169,93 @@ describe("large-review prompts: excluded-file manifest and verification", () => 
     expect(prompt).toContain("Before reporting any CRITICAL or HIGH finding, verify the claimed behavior");
   });
 });
+
+describe("frontend review checklist in clustered reviews", () => {
+  const a = mkCluster("a");
+  // Frontend primary repo, so the Angular checklist applies.
+  const feMetadata = { ...metadata, primaryRepoId: "fe" };
+  const jira = "--- BEGIN JIRA STORY CONTEXT ---\nAcceptance criteria:\n|AC-9|search|\n--- END JIRA STORY CONTEXT ---";
+  it("cluster prompt includes the frontend checklist and AC coverage", () => {
+    const prompt = buildClusterPrompt({
+      request,
+      metadata: feMetadata,
+      cluster: a,
+      contextPack: "## CTX-PACK",
+      clusterNames: [a.name],
+      primaryWorktree: "/p",
+      backendRepoIds: ["be"],
+      frontendRepoIds: ["fe"],
+      jiraContext: jira,
+    });
+    expect(prompt).toContain("Frontend (Angular) checklist");
+    expect(prompt).toContain("matDatepickerParse");
+    expect(prompt).toContain("Cross-repo contracts:");
+    expect(prompt).toContain("Acceptance-criteria coverage:");
+  });
+  it("merge prompt includes the frontend checklist and AC coverage", () => {
+    const prompt = buildMergePrompt({
+      request,
+      metadata: feMetadata,
+      outcomes: [],
+      coverage: { totalClusters: 0, reviewedClusters: 0, unreviewedFiles: [], excluded: [], truncatedFiles: [] },
+      jiraContext: jira,
+      frontendRepoIds: ["fe"],
+    });
+    expect(prompt).toContain("Frontend (Angular) checklist");
+    expect(prompt).toContain("Acceptance-criteria coverage:");
+  });
+});
+
+describe("worktree search guidance and checklist scoping in clustered reviews", () => {
+  const a = mkCluster("a");
+  const coverage: CoverageInfo = {
+    totalClusters: 1,
+    reviewedClusters: 1,
+    unreviewedFiles: [],
+    excluded: [],
+    truncatedFiles: [],
+  };
+  const cluster = (metadata: typeof metadata) =>
+    buildClusterPrompt({
+      request,
+      metadata,
+      cluster: a,
+      contextPack: "## CTX-PACK",
+      clusterNames: [a.name],
+      primaryWorktree: "/wt/rev/be",
+      backendRepoIds: ["be"],
+      frontendRepoIds: ["fe"],
+    });
+  const merge = (metadata: typeof metadata, extra: { frontendRepoIds?: string[]; primaryWorktree?: string } = {}) =>
+    buildMergePrompt({ request, metadata, outcomes: [], coverage, ...extra });
+  const backendOnly = { ...metadata, primaryRepoId: "be", companions: [] };
+  const backendWithFe = {
+    ...metadata,
+    primaryRepoId: "be",
+    companions: [{ repoId: "fe", branch: "b", usedFallback: false, reason: "r", worktreePath: "/wt/rev/fe", headSha: "s" }],
+  };
+
+  it("cluster and merge prompts tell the reviewer to search each worktree separately", () => {
+    for (const prompt of [cluster(metadata), merge(metadata, { frontendRepoIds: ["fe"], primaryWorktree: "/wt/rev/p" })]) {
+      expect(prompt).toContain("run Grep, Glob, and Read against each worktree path separately");
+      expect(prompt).toContain("Never pass the folder that contains these worktrees");
+      expect(prompt).toContain("repeat it once against each listed worktree path");
+    }
+  });
+
+  it("merge prompt lists the primary and companion worktree paths", () => {
+    const prompt = merge(backendWithFe, { frontendRepoIds: ["fe"], primaryWorktree: "/wt/rev/be" });
+    expect(prompt).toContain("Primary worktree: /wt/rev/be");
+    expect(prompt).toContain("Companion worktree (fe): /wt/rev/fe");
+  });
+
+  it("omits the Angular checklist for pure backend reviews", () => {
+    expect(cluster(backendOnly)).not.toContain("Frontend (Angular) checklist");
+    expect(merge(backendOnly, { frontendRepoIds: ["fe"] })).not.toContain("Frontend (Angular) checklist");
+  });
+
+  it("keeps the Angular checklist for backend reviews with a frontend companion", () => {
+    expect(cluster(backendWithFe)).toContain("Frontend (Angular) checklist");
+    expect(merge(backendWithFe, { frontendRepoIds: ["fe"] })).toContain("Frontend (Angular) checklist");
+  });
+});
