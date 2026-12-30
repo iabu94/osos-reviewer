@@ -169,3 +169,36 @@ describe("large-review prompts: excluded-file manifest and verification", () => 
     expect(prompt).toContain("Before reporting any CRITICAL or HIGH finding, verify the claimed behavior");
   });
 });
+
+describe("frontend review checklist in clustered reviews", () => {
+  const a = mkCluster("a");
+  const jira = "--- BEGIN JIRA STORY CONTEXT ---\nAcceptance criteria:\n|AC-9|search|\n--- END JIRA STORY CONTEXT ---";
+  it("cluster prompt includes the frontend checklist and AC coverage", () => {
+    const prompt = buildClusterPrompt({
+      request,
+      metadata,
+      cluster: a,
+      contextPack: "## CTX-PACK",
+      clusterNames: [a.name],
+      primaryWorktree: "/p",
+      backendRepoIds: ["be"],
+      frontendRepoIds: ["fe"],
+      jiraContext: jira,
+    });
+    expect(prompt).toContain("Frontend (Angular) checklist");
+    expect(prompt).toContain("matDatepickerParse");
+    expect(prompt).toContain("Cross-repo contracts:");
+    expect(prompt).toContain("Acceptance-criteria coverage:");
+  });
+  it("merge prompt includes the frontend checklist and AC coverage", () => {
+    const prompt = buildMergePrompt({
+      request,
+      metadata,
+      outcomes: [],
+      coverage: { totalClusters: 0, reviewedClusters: 0, unreviewedFiles: [], excluded: [], truncatedFiles: [] },
+      jiraContext: jira,
+    });
+    expect(prompt).toContain("Frontend (Angular) checklist");
+    expect(prompt).toContain("Acceptance-criteria coverage:");
+  });
+});

@@ -168,3 +168,41 @@ describe("buildReviewPrompt excluded-file manifest and verification", () => {
     expect(prompt).toContain("drop the finding");
   });
 });
+
+describe("frontend review checklist and acceptance-criteria coverage", () => {
+  const feMetadata: ReviewMetadata = { ...minimalMetadata, primaryRepoId: "fe" };
+  const jira = "--- BEGIN JIRA STORY CONTEXT ---\nAcceptance criteria:\n|AC-9|search|\n--- END JIRA STORY CONTEXT ---";
+
+  it("single-pass prompt includes the frontend checklist", () => {
+    const prompt = buildReviewPrompt({
+      request: { prUrl: "https://github.com/acme/fe/pull/1", reviewId: "rev1" },
+      metadata: feMetadata,
+      diff: "diff --git a/x b/x\n",
+      primaryWorktree: "/tmp/p",
+      backendRepoIds: ["be"],
+      frontendRepoIds: ["fe"],
+    });
+    expect(prompt).toContain("Frontend (Angular) checklist");
+    expect(prompt).toContain("matDatepickerParse");
+    expect(prompt).toContain("direct navigation");
+    expect(prompt).toContain("Prefill and validator compatibility");
+    expect(prompt).toContain("List filters and query formats");
+    expect(prompt).toContain("Initialization on direct navigation");
+    expect(prompt).toContain("State guards on edit and status transitions");
+    expect(prompt).not.toContain("Acceptance-criteria coverage:");
+  });
+
+  it("single-pass prompt asks for acceptance-criteria coverage when Jira context is present", () => {
+    const prompt = buildReviewPrompt({
+      request: { prUrl: "https://github.com/acme/fe/pull/1", reviewId: "rev1" },
+      metadata: feMetadata,
+      diff: "diff --git a/x b/x\n",
+      primaryWorktree: "/tmp/p",
+      backendRepoIds: ["be"],
+      frontendRepoIds: ["fe"],
+      jiraContext: jira,
+    });
+    expect(prompt).toContain("Acceptance-criteria coverage:");
+    expect(prompt).toContain("AC-9");
+  });
+});

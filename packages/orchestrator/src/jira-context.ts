@@ -2,7 +2,7 @@
  * Optional Jira Cloud story context for reviews.
  *
  * Extracts Jira issue keys referenced by a PR (title, head branch, body), fetches
- * each issue (summary, description, type, status, recent comments) from the Jira
+ * each issue (summary, description, acceptance criteria, type, status, recent comments) from the Jira
  * Cloud REST API v3, converts Atlassian Document Format (ADF) to plain text, and
  * renders a character-bounded context block for the review prompts.
  *
@@ -350,6 +350,8 @@ export type JiraIssueContext = {
   issueType: string;
   status: string;
   description: string;
+  /** Text of custom fields named like "Acceptance Criteria" (empty when the issue has none). */
+  acceptanceCriteria?: string;
   comments: Array<{ author: string; created: string; text: string }>;
   totalComments: number;
 };
@@ -392,9 +394,10 @@ export async function fetchJiraIssue(
   const fetchImpl = opts.fetchImpl ?? fetch;
   const timeoutMs = opts.timeoutMs ?? config.timeoutMs;
   const maxComments = opts.maxComments ?? JIRA_MAX_COMMENTS_PER_ISSUE;
+  // No `fields` filter: custom fields (such as "Acceptance Criteria") have instance-specific ids,
+  // so all fields are fetched and `expand=names` maps field ids to their display names.
   const url =
-    `${normalizeBaseUrl(config.baseUrl)}/rest/api/3/issue/${encodeURIComponent(key)}` +
-    "?fields=summary,description,issuetype,status,comment";
+    `${normalizeBaseUrl(config.baseUrl)}/rest/api/3/issue/${encodeURIComponent(key)}?expand=names`;
   const auth = Buffer.from(`${config.email}:${config.apiToken}`).toString("base64");
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -444,6 +447,10 @@ export async function fetchJiraIssue(
     issueType: typeof fields.issuetype?.name === "string" ? fields.issuetype.name : "",
     status: typeof fields.status?.name === "string" ? fields.status.name : "",
     description: adfToText(fields.description),
+    acceptanceCriteria: extractAcceptanceCriteria(
+      fields as Record<string, unknown>,
+      (json as { names?: unknown })?.names,
+    ),
     comments: recent.map((c) => ({
       author:
         typeof (c.author as { displayName?: unknown } | undefined)?.displayName === "string"
@@ -456,30 +463,182 @@ export async function fetchJiraIssue(
   };
 }
 
+/** Field display names treated as acceptance criteria (case-insensitive). */
+const ACCEPTANCE_CRITERIA_NAME = /acceptance\s+criteria/i;
+
+/**
+ * Collects the text of every field whose display name matches "acceptance criteria",
+ * using the `names` map returned by `expand=names`. Never throws.
+ */
+export function extractAcceptanceCriteria(fields: Record<string, unknown>, names: unknown): string {
+  if (!names || typeof names !== "object") return "";
+  const parts: string[] = [];
+  for (const [id, name] of Object.entries(names as Record<string, unknown>)) {
+    if (typeof name !== "string" || !ACCEPTANCE_CRITERIA_NAME.test(name)) continue;
+    const value = fields[id];
+    if (value === null || value === undefined) continue;
+    const text = adfToText(value);
+    if (text) parts.push(text);
+  }
+  return parts.join("\n\n");
+}
+
 function truncate(text: string, max: number): string {
   if (text.length <= max) return text;
   if (max <= 20) return text.slice(0, Math.max(0, max));
   return text.slice(0, max - 15).trimEnd() + "\n[...truncated]";
 }
 
-/** Renders one issue as plain text. */
-export function renderJiraIssue(issue: JiraIssueContext): string {
+/**
+ * Compacts acceptance-criteria text so more criteria fit in the character budget:
+ * table cells lose their padding spaces ("| AC-1 | x |" -> "|AC-1|x|"), separator rows
+ * ("|---|---|") and a leading "Acceptance Criteria" title line are dropped.
+ */
+export function compactAcceptanceCriteria(text: string): string {
+  return text
+    .split("\n")
+    .map((line) => {
+      const t = line.trim();
+      if (!t.startsWith("|") || !t.endsWith("|")) return t === "Acceptance Criteria" ? "" : line;
+      if (/^\|[\s|:-]*\|$/.test(t) && t.includes("-")) return "";
+      return `|${t
+        .slice(1, -1)
+        .split("|")
+        .map((c) => c.trim())
+        .join("|")}|`;
+    })
+    .filter((line, i, all) => !(line === "" && (i === 0 || all[i - 1] === "")))
+    .join("\n")
+    .trim();
+}
+
+type IssueSection = { text: string; priority: number };
+
+const TRUNCATION_MARK = "\n[...truncated]";
+
+/**
+ * Splits one issue into sections in render order, each with a priority:
+ * 0 = header and acceptance criteria (kept first), 1 = description, 2 = comments.
+ */
+function issueSections(issue: JiraIssueContext): IssueSection[] {
   const meta = [issue.issueType, issue.status].filter(Boolean).join(", ");
-  const lines = [`## ${issue.key}: ${issue.summary}${meta ? ` (${meta})` : ""}`];
-  lines.push("Description:", issue.description || "(no description)");
+  const sections: IssueSection[] = [
+    { text: `## ${issue.key}: ${issue.summary}${meta ? ` (${meta})` : ""}`, priority: 0 },
+  ];
+  const ac = compactAcceptanceCriteria(issue.acceptanceCriteria ?? "");
+  if (ac) {
+    sections.push({ text: `Acceptance criteria:\n${ac}`, priority: 0 });
+  }
+  sections.push({ text: `Description:\n${issue.description || "(no description)"}`, priority: 1 });
   if (issue.comments.length > 0) {
     const omitted = issue.totalComments - issue.comments.length;
-    lines.push(
+    const lines = [
       omitted > 0
         ? `Comments (latest ${issue.comments.length} of ${issue.totalComments}):`
         : "Comments:",
-    );
+    ];
     for (const c of issue.comments) {
       const head = [c.author, c.created].filter(Boolean).join(", ");
       lines.push(indentLines(c.text || "(empty)", "  ", `- ${head}: `));
     }
+    sections.push({ text: lines.join("\n"), priority: 2 });
   }
-  return lines.join("\n");
+  return sections;
+}
+
+/** Renders one issue as plain text. */
+export function renderJiraIssue(issue: JiraIssueContext): string {
+  return issueSections(issue)
+    .map((s) => s.text)
+    .join("\n");
+}
+
+/**
+ * Distributes `budget` characters over `lengths` so that items that fit within an equal
+ * share keep their full length and the freed space is shared by the longer items.
+ */
+function fairShare(lengths: number[], budget: number): number[] {
+  const alloc = lengths.map(() => 0);
+  let remaining = Math.max(0, budget);
+  let open = lengths.map((_, i) => i);
+  while (open.length > 0) {
+    const share = Math.floor(remaining / open.length);
+    const fits = open.filter((i) => lengths[i]! <= share);
+    if (fits.length === 0) {
+      for (const i of open) alloc[i] = share;
+      // Hand out the rounding remainder one character at a time.
+      let extra = remaining - share * open.length;
+      for (const i of open) {
+        if (extra <= 0) break;
+        alloc[i]! += 1;
+        extra -= 1;
+      }
+      break;
+    }
+    for (const i of fits) {
+      alloc[i] = lengths[i]!;
+      remaining -= lengths[i]!;
+    }
+    open = open.filter((i) => lengths[i]! > share);
+  }
+  return alloc;
+}
+
+/**
+ * Renders the issues within `budget` characters. When everything fits, the output is the
+ * plain concatenation. Otherwise each issue gets a fair share of the budget, and within an
+ * issue the acceptance criteria are kept before the description and comments, so a long
+ * description of an earlier ticket cannot push later tickets or acceptance criteria out.
+ */
+function renderBoundedIssues(issues: JiraIssueContext[], budget: number): string {
+  const rendered = issues.map(renderJiraIssue);
+  const full = rendered.join("\n\n");
+  if (full.length <= budget) return full;
+
+  const separators = 2 * Math.max(0, issues.length - 1);
+  const shares = fairShare(
+    rendered.map((r) => r.length),
+    budget - separators,
+  );
+  const out = issues.map((issue, idx) => {
+    const text = rendered[idx]!;
+    const limit = shares[idx]!;
+    if (text.length <= limit) return text;
+    const sections = issueSections(issue);
+    // Offsets of each section start in the rendered issue.
+    const starts: number[] = [];
+    let pos = 0;
+    for (const s of sections) {
+      starts.push(pos);
+      pos += s.text.length + 1;
+    }
+    const keep = sections.map(() => false);
+    for (const p of [0, 1, 2]) {
+      sections.forEach((s, i) => {
+        if (s.priority !== p) return;
+        const end = starts[i]! + s.text.length;
+        if (end <= limit) {
+          keep[i] = true;
+        }
+      });
+    }
+    const keptText = sections
+      .filter((_, i) => keep[i])
+      .map((s) => s.text)
+      .join("\n");
+    // Fill remaining room with the start of the first omitted section (in render order).
+    const nextIdx = keep.findIndex((k) => !k);
+    let result = keptText;
+    if (nextIdx >= 0) {
+      const room = limit - (keptText ? keptText.length + 1 : 0) - TRUNCATION_MARK.length;
+      if (room > 40) {
+        const piece = sections[nextIdx]!.text.slice(0, room).trimEnd();
+        result = keptText ? `${keptText}\n${piece}` : piece;
+      }
+    }
+    return `${result}${TRUNCATION_MARK}`;
+  });
+  return truncate(out.join("\n\n"), budget);
 }
 
 export const JIRA_CONTEXT_HEADER_LINES: readonly string[] = [
@@ -493,11 +652,10 @@ export const JIRA_CONTEXT_FOOTER = "--- END JIRA STORY CONTEXT ---";
  */
 export function formatJiraContext(issues: JiraIssueContext[], maxChars: number): string {
   if (issues.length === 0) return "";
-  const body = issues.map(renderJiraIssue).join("\n\n");
   const overhead =
     JIRA_CONTEXT_HEADER_LINES.join("\n").length + JIRA_CONTEXT_FOOTER.length + 2;
   const budget = Math.max(0, maxChars - overhead);
-  const bounded = truncate(body, budget);
+  const bounded = renderBoundedIssues(issues, budget);
   return [...JIRA_CONTEXT_HEADER_LINES, bounded, JIRA_CONTEXT_FOOTER].join("\n");
 }
 

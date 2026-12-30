@@ -7,6 +7,8 @@ import {
   formatJiraContext,
   loadJiraContextForPr,
   sanitizeJiraError,
+  extractAcceptanceCriteria,
+  compactAcceptanceCriteria,
   type JiraIssueContext,
 } from "../src/jira-context.js";
 
@@ -216,7 +218,7 @@ describe("fetchJiraIssue", () => {
     const issue = await fetchJiraIssue("FSC-4238", cfg, { fetchImpl: fetchImpl as unknown as typeof fetch });
     const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, RequestInit];
     expect(url).toBe(
-      "https://example.atlassian.net/rest/api/3/issue/FSC-4238?fields=summary,description,issuetype,status,comment",
+      "https://example.atlassian.net/rest/api/3/issue/FSC-4238?expand=names",
     );
     const headers = init.headers as Record<string, string>;
     expect(headers.Accept).toBe("application/json");
@@ -439,6 +441,105 @@ describe("loadJiraContextForPr", () => {
       fetchImpl: fetchImpl as unknown as typeof fetch,
     });
     expect(out!.length).toBeLessThanOrEqual(600);
+    expect(out).toContain("[...truncated]");
+  });
+});
+
+describe("acceptance criteria", () => {
+  const acDoc = {
+    type: "doc",
+    content: [
+      para(text("Acceptance Criteria")),
+      {
+        type: "table",
+        content: [
+          {
+            type: "tableRow",
+            content: [
+              { type: "tableHeader", content: [para(text("#"))] },
+              { type: "tableHeader", content: [para(text("Then"))] },
+            ],
+          },
+          {
+            type: "tableRow",
+            content: [
+              { type: "tableCell", content: [para(text("AC-9"))] },
+              { type: "tableCell", content: [para(text("The list filters to plans that match the search text"))] },
+            ],
+          },
+        ],
+      },
+    ],
+  };
+
+  it("extracts fields whose display name is an acceptance-criteria field", () => {
+    const out = extractAcceptanceCriteria(
+      { customfield_10598: acDoc, customfield_1: "ignored", description: "d" },
+      { customfield_10598: "Acceptance Criteria", customfield_1: "Product", description: "Description" },
+    );
+    expect(out).toContain("AC-9");
+    expect(out).toContain("match the search text");
+    expect(out).not.toContain("ignored");
+  });
+
+  it("returns empty when names are missing or no criteria field exists", () => {
+    expect(extractAcceptanceCriteria({ customfield_10598: acDoc }, undefined)).toBe("");
+    expect(extractAcceptanceCriteria({ description: "d" }, { description: "Description" })).toBe("");
+    expect(extractAcceptanceCriteria({ customfield_10598: null }, { customfield_10598: "Acceptance Criteria" })).toBe("");
+  });
+
+  it("fetchJiraIssue reads acceptance criteria via expand=names", async () => {
+    const body = issueJson("HRMS-1") as { fields: Record<string, unknown> };
+    body.fields.customfield_10598 = acDoc;
+    (body as Record<string, unknown>).names = { customfield_10598: "Acceptance Criteria" };
+    const fetchImpl = vi.fn(async () => jsonResponse(body));
+    const issue = await fetchJiraIssue("HRMS-1", cfg, { fetchImpl: fetchImpl as unknown as typeof fetch });
+    expect(issue.acceptanceCriteria).toContain("AC-9");
+  });
+
+  it("compacts table padding, separator rows and the title line", () => {
+    const out = compactAcceptanceCriteria(
+      "Acceptance Criteria\n\n| # | Given | Then |\n|---|---|---|\n| AC-9 | open | search filters |",
+    );
+    expect(out).toBe("|#|Given|Then|\n\n|AC-9|open|search filters|");
+  });
+
+  const mk = (key: string, desc: string, ac?: string): JiraIssueContext => ({
+    key,
+    summary: "S",
+    issueType: "Story",
+    status: "Open",
+    description: desc,
+    comments: [],
+    totalComments: 0,
+    acceptanceCriteria: ac,
+  });
+
+  it("renders acceptance criteria before the description", () => {
+    const out = formatJiraContext([mk("HRMS-1", "the description", "AC-1: must search")], 8000);
+    expect(out.indexOf("Acceptance criteria:")).toBeGreaterThan(-1);
+    expect(out.indexOf("AC-1: must search")).toBeLessThan(out.indexOf("the description"));
+  });
+
+  it("keeps every ticket and its acceptance criteria when the budget is tight", () => {
+    const issues = [
+      mk("HRMS-1", "d1 ".repeat(700), "AC-9: search must filter plans\n" + "AC-x: filler criterion\n".repeat(120)),
+      mk("HRMS-2", "d2 ".repeat(300), "AC-1: card is shown\n" + "AC-y: filler criterion\n".repeat(40)),
+      mk("HRMS-3", "d3 ".repeat(900), "AC-2: step one opens\n" + "AC-z: filler criterion\n".repeat(150)),
+      mk("HRMS-4", "d4 ".repeat(600), "AC-3: review opens\n" + "AC-w: filler criterion\n".repeat(90)),
+    ];
+    const out = formatJiraContext(issues, 3000);
+    expect(out.length).toBeLessThanOrEqual(3000);
+    for (const k of ["HRMS-1", "HRMS-2", "HRMS-3", "HRMS-4"]) expect(out).toContain("## " + k + ":");
+    for (const ac of ["AC-9: search must filter plans", "AC-1: card is shown", "AC-2: step one opens", "AC-3: review opens"]) {
+      expect(out).toContain(ac);
+    }
+  });
+
+  it("still truncates a single oversized issue to maxChars", () => {
+    const out = formatJiraContext([mk("HRMS-1", "x".repeat(9000), "AC-1: first criterion")], 600);
+    expect(out.length).toBeLessThanOrEqual(600);
+    expect(out).toContain("AC-1: first criterion");
     expect(out).toContain("[...truncated]");
   });
 });
