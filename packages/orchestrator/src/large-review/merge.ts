@@ -50,6 +50,10 @@ export async function mergeReports(opts: {
   log?: (msg: string) => void;
   /** Optional rendered Jira story context block added to the merge prompt. */
   jiraContext?: string;
+  /** Frontend repo ids; the Angular checklist is included only when a frontend repo is involved. */
+  frontendRepoIds?: string[];
+  /** Primary worktree path, listed in the merge prompt. */
+  primaryWorktree?: string;
 }): Promise<ReviewReport> {
   const reviewed = opts.outcomes.filter((o) => o.status === "reviewed" && o.report);
   if (reviewed.length === 0) {
@@ -69,7 +73,7 @@ export async function mergeReports(opts: {
   let result = findings;
   try {
     const merged = await opts.runMerge(
-      buildMergePrompt({ request: opts.request, metadata: opts.metadata, outcomes: opts.outcomes, coverage: opts.coverage, jiraContext: opts.jiraContext }),
+      buildMergePrompt({ request: opts.request, metadata: opts.metadata, outcomes: opts.outcomes, coverage: opts.coverage, jiraContext: opts.jiraContext, frontendRepoIds: opts.frontendRepoIds, primaryWorktree: opts.primaryWorktree }),
     );
     summary = merged.summary;
     const seen = new Set(findings.map(keyOf));

@@ -252,6 +252,8 @@ export async function reviewLarge(input: {
     request,
     metadata,
     jiraContext: input.jiraContext,
+    frontendRepoIds,
+    primaryWorktree: input.primaryWorktree,
     runMerge: (prompt) => {
       log("large-review: merge");
       return callClaude(prompt, { keepSummary: true });

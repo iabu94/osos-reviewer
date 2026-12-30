@@ -206,3 +206,38 @@ describe("frontend review checklist and acceptance-criteria coverage", () => {
     expect(prompt).toContain("AC-9");
   });
 });
+
+describe("worktree search guidance and checklist scoping in the single-pass prompt", () => {
+  const build = (metadata: ReviewMetadata) =>
+    buildReviewPrompt({
+      request: { prUrl: "https://github.com/acme/x/pull/1", reviewId: "rev1" },
+      metadata,
+      diff: "diff --git a/x b/x\n",
+      primaryWorktree: "/wt/rev/be",
+      backendRepoIds: ["be"],
+      frontendRepoIds: ["fe"],
+    });
+  const backendOnly: ReviewMetadata = { ...minimalMetadata, primaryRepoId: "be", companions: [] };
+  const backendWithFe: ReviewMetadata = {
+    ...minimalMetadata,
+    primaryRepoId: "be",
+    companions: [{ ...minimalMetadata.companions[0], repoId: "fe", worktreePath: "/wt/rev/fe" }],
+  };
+  const frontend: ReviewMetadata = { ...minimalMetadata, primaryRepoId: "fe", companions: [] };
+
+  it("tells the reviewer to search each worktree separately and never the parent folder", () => {
+    const prompt = build(backendWithFe);
+    expect(prompt).toContain("run Grep, Glob, and Read against each worktree path separately");
+    expect(prompt).toContain("Never pass the folder that contains these worktrees");
+    expect(prompt).toContain("repeat it once against each listed worktree path, including the companion worktree");
+  });
+
+  it("omits the Angular checklist for a pure backend review", () => {
+    expect(build(backendOnly)).not.toContain("Frontend (Angular) checklist");
+  });
+
+  it("includes the Angular checklist for frontend primaries and backend primaries with a frontend companion", () => {
+    expect(build(frontend)).toContain("Frontend (Angular) checklist");
+    expect(build(backendWithFe)).toContain("Frontend (Angular) checklist");
+  });
+});

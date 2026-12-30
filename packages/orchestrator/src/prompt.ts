@@ -76,6 +76,43 @@ export const ACCEPTANCE_CRITERIA_COVERAGE_LINES: readonly string[] = [
 ];
 
 /**
+ * Worktree search guidance shared by the single-pass, cluster, and merge prompts.
+ * Claude runs with --permission-mode dontAsk; cwd is the primary worktree and only the
+ * companion worktrees are added with --add-dir. The review folder that contains them
+ * (<worktreeRoot>/<reviewId>) is outside those directories, so Grep/Glob on it is denied.
+ */
+export const WORKTREE_SEARCH_LINES: readonly string[] = [
+  "Searching the worktrees: run Grep, Glob, and Read against each worktree path separately:",
+  "the Primary worktree path, or a path inside it, and each Companion worktree path listed for this review (relative paths resolve inside the Primary worktree).",
+  "Never pass the folder that contains these worktrees (the review folder one level above the Primary worktree, for example <worktreeRoot>/<reviewId>)",
+  "or any higher folder as the path: it is outside the allowed directories, so the search is denied in don't-ask mode.",
+  "If a search is denied, do not give up on the check: repeat it once against each listed worktree path, including the companion worktree.",
+  "",
+];
+
+/**
+ * True when the Angular checklist applies: the primary repo is a frontend repo, or a
+ * frontend repo is checked out as a companion. Pure backend reviews skip it.
+ */
+export function frontendChecklistApplies(
+  metadata: Pick<ReviewMetadata, "primaryRepoId" | "companions">,
+  frontendRepoIds: readonly string[],
+): boolean {
+  return (
+    frontendRepoIds.includes(metadata.primaryRepoId) ||
+    metadata.companions.some((c) => frontendRepoIds.includes(c.repoId))
+  );
+}
+
+/** Frontend checklist lines when it applies, otherwise nothing. */
+export function frontendChecklistLines(
+  metadata: Pick<ReviewMetadata, "primaryRepoId" | "companions">,
+  frontendRepoIds: readonly string[],
+): string[] {
+  return frontendChecklistApplies(metadata, frontendRepoIds) ? [...FRONTEND_REVIEW_CHECKLIST_LINES, ""] : [];
+}
+
+/**
  * Guidance and Jira story context block shared by the single-pass, cluster, and
  * merge prompts. Empty when no Jira context was loaded.
  */
@@ -146,8 +183,8 @@ export function buildReviewPrompt(input: {
     ...REPO_CONVENTION_GUIDANCE_LINES,
     ...HIGH_SEVERITY_VERIFICATION_LINES,
     "",
-    ...FRONTEND_REVIEW_CHECKLIST_LINES,
-    "",
+    ...frontendChecklistLines(input.metadata, input.frontendRepoIds),
+    ...WORKTREE_SEARCH_LINES,
     "The host enforces JSON Schema via Claude structured output. Required report fields: summary (string) and findings (array).",
     "",
     `Review ID: ${input.request.reviewId}`,
