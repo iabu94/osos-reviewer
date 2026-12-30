@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import { NO_FINDINGS_SUMMARY, type ReviewFinding } from "@osos-reviewer/shared";
 import {
   buildGithubReviewPayload,
+  parseRightSideHunks,
   reviewIdMarker,
 } from "../src/github-review-markdown.js";
 
@@ -147,6 +148,199 @@ describe("buildGithubReviewPayload", () => {
     expect(payload.body).toContain("fe issue");
   });
 
+  it("caps inline comments at 20, keeping the most severe findings inline", () => {
+    const severities = ["info", "low", "medium", "high", "critical"] as const;
+    const findings = Array.from({ length: 25 }, (_, i) =>
+      finding({
+        title: `f${i}`,
+        // Least severe first, so ordering must move severe findings up.
+        severity: severities[Math.floor(i / 5)],
+        repo: "acme/be",
+        filePath: "src/A.cs",
+        lineStart: i + 1,
+      }),
+    );
+    const payload = buildGithubReviewPayload(
+      {
+        reviewId: "rev5b",
+        status: "completed",
+        report: { summary: "many", findings },
+      },
+      pull,
+    );
+    expect(payload.comments).toHaveLength(20);
+    const lines = payload.comments.map((c) => c.line);
+    // critical (21-25), high (16-20), medium (11-15), low (6-10) = 20; info dropped.
+    expect(lines).toEqual([
+      21, 22, 23, 24, 25, 16, 17, 18, 19, 20, 11, 12, 13, 14, 15, 6, 7, 8, 9, 10,
+    ]);
+    expect(payload.body).toContain("25 comments: 5 critical, 5 high, 5 medium, 5 low, 5 info.");
+    expect(payload.body.match(/over the 20 inline comment cap/g)).toHaveLength(5);
+    expect(payload.body).toContain("**[INFO]** f0");
+  });
+
+  it("minimal body: marker and counts by severity, no summary or repeated findings", () => {
+    const payload = buildGithubReviewPayload(
+      {
+        reviewId: "rev6",
+        status: "completed",
+        report: {
+          summary: "A long model summary that should not appear.",
+          findings: [
+            finding({ title: "m", severity: "medium", filePath: "src/A.cs", lineStart: 1 }),
+            finding({ title: "l1", severity: "low", filePath: "src/A.cs", lineStart: 2 }),
+            finding({ title: "l2", severity: "low", filePath: "src/B.cs", lineStart: 3 }),
+            finding({ title: "i", severity: "info", filePath: "src/B.cs", lineStart: 4 }),
+          ],
+        },
+      },
+      pull,
+    );
+    expect(payload.body).toBe(
+      `${reviewIdMarker("rev6")}\n\n4 comments: 1 medium, 2 low, 1 info.`,
+    );
+    expect(payload.comments).toHaveLength(4);
+    expect(payload.comments.map((c) => c.body.split("\n")[0])).toEqual([
+      "**MEDIUM** — m",
+      "**LOW** — l1",
+      "**LOW** — l2",
+      "**INFO** — i",
+    ]);
+  });
+
+  it("minor findings are posted inline with their severity tag", () => {
+    const payload = buildGithubReviewPayload(
+      {
+        reviewId: "rev7",
+        status: "completed",
+        report: {
+          summary: "s",
+          findings: [
+            finding({ title: "nit", severity: "low", filePath: "src/A.cs", lineStart: 2 }),
+            finding({ title: "note", severity: "info", filePath: "src/B.cs", lineStart: 3 }),
+          ],
+        },
+      },
+      pull,
+    );
+    expect(payload.comments).toHaveLength(2);
+    expect(payload.comments[0]!.body).toContain("**LOW**");
+    expect(payload.comments[1]!.body).toContain("**INFO**");
+    expect(payload.body).toContain("2 comments: 1 low, 1 info.");
+    expect(payload.body).not.toContain("Minor notes");
+  });
+
+  it("unplaceable findings appear as one concise bullet each", () => {
+    const payload = buildGithubReviewPayload(
+      {
+        reviewId: "rev8",
+        status: "completed",
+        report: {
+          summary: "s",
+          findings: [
+            finding({ title: "ok", filePath: "src/A.cs", lineStart: 2 }),
+            finding({ title: "fe issue", repo: "acme/fe", filePath: "src/A.cs", lineStart: 1 }),
+            finding({ title: "no line", filePath: "src/B.cs", lineStart: null }),
+            finding({ title: "missing file", filePath: "src/Gone.cs", lineStart: 4 }),
+          ],
+        },
+      },
+      pull,
+    );
+    expect(payload.comments).toHaveLength(1);
+    expect(payload.body).toBe(
+      [
+        reviewIdMarker("rev8"),
+        "",
+        "4 comments: 4 medium.",
+        "",
+        "Not posted inline (3):",
+        "- **[MEDIUM]** fe issue (acme/fe:`src/A.cs:1`) — cross-repo",
+        "- **[MEDIUM]** no line (`src/B.cs`) — no line",
+        "- **[MEDIUM]** missing file (`src/Gone.cs:4`) — file not in the PR diff",
+      ].join("\n"),
+    );
+  });
+
+  describe("diff line placement", () => {
+    const patchA = [
+      "@@ -10,4 +10,5 @@ class A",
+      " context 10",
+      "-removed",
+      "+added 11",
+      " context 12",
+      " context 13",
+      "@@ -40,2 +41,2 @@",
+      " context 41",
+      "-old",
+      "+new 42",
+    ].join("\n");
+    const withPatch = { ...pull, filePatches: { "src/A.cs": patchA } };
+
+    it("parses RIGHT-side lines per hunk", () => {
+      const hunks = parseRightSideHunks(patchA);
+      expect(hunks.map((h) => [...h])).toEqual([
+        [10, 11, 12, 13],
+        [41, 42],
+      ]);
+    });
+
+    it("moves findings on lines outside the diff to the body", () => {
+      const payload = buildGithubReviewPayload(
+        {
+          reviewId: "rev9",
+          status: "completed",
+          report: {
+            summary: "s",
+            findings: [
+              finding({ title: "on context", severity: "low", filePath: "src/A.cs", lineStart: 12 }),
+              finding({ title: "outside", severity: "high", filePath: "src/A.cs", lineStart: 30 }),
+              finding({ title: "second hunk", filePath: "src/A.cs", lineStart: 42 }),
+            ],
+          },
+        },
+        withPatch,
+      );
+      expect(payload.comments.map((c) => c.line)).toEqual([30, 42, 12].filter((l) => l !== 30));
+      expect(payload.body).toContain("- **[HIGH]** outside (`src/A.cs:30`) — line not in the PR diff");
+    });
+
+    it("drops the multi-line range when the end line is outside the hunk", () => {
+      const payload = buildGithubReviewPayload(
+        {
+          reviewId: "rev10",
+          status: "completed",
+          report: {
+            summary: "s",
+            findings: [
+              finding({ title: "range", filePath: "src/A.cs", lineStart: 12, lineEnd: 41 }),
+              finding({ title: "in hunk", filePath: "src/A.cs", lineStart: 11, lineEnd: 13 }),
+            ],
+          },
+        },
+        withPatch,
+      );
+      expect(payload.comments[0]).toMatchObject({ line: 12 });
+      expect(payload.comments[0]).not.toHaveProperty("start_line");
+      expect(payload.comments[1]).toMatchObject({ start_line: 11, line: 13 });
+    });
+
+    it("does not pre-filter files whose patch is unavailable", () => {
+      const payload = buildGithubReviewPayload(
+        {
+          reviewId: "rev11",
+          status: "completed",
+          report: {
+            summary: "s",
+            findings: [finding({ title: "b", filePath: "src/B.cs", lineStart: 999 })],
+          },
+        },
+        withPatch,
+      );
+      expect(payload.comments).toHaveLength(1);
+    });
+  });
+
   it("caps inline comments at 20", () => {
     const findings = Array.from({ length: 25 }, (_, i) =>
       finding({
@@ -165,6 +359,7 @@ describe("buildGithubReviewPayload", () => {
       pull,
     );
     expect(payload.comments).toHaveLength(20);
-    expect(payload.body).toMatch(/5 more findings omitted/i);
+    expect(payload.body).toContain("Not posted inline (5):");
+    expect(payload.body).toContain("over the 20 inline comment cap");
   });
 });

@@ -11,6 +11,11 @@ export type GithubPullDetails = {
   headRef: string;
   baseRef: string;
   filePaths: string[];
+  /**
+   * Unified diff patch per file path, when GitHub returns one (omitted for
+   * binary or very large files). Used to keep inline comments on diff lines.
+   */
+  filePatches?: Record<string, string>;
   /** PR description (may reference Jira tickets); empty when absent. */
   body: string;
   /** GitHub login of the PR author, when available. */
@@ -48,6 +53,7 @@ export async function fetchGithubPullDetails(
   };
 
   const filePaths: string[] = [];
+  const filePatches: Record<string, string> = {};
   let filesUrl: string | null =
     `https://api.github.com/repos/${owner}/${repo}/pulls/${number}/files?per_page=100`;
   while (filesUrl) {
@@ -59,9 +65,12 @@ export async function fetchGithubPullDetails(
         `GitHub pull request files lookup failed with status ${filesRes.status}`,
       );
     }
-    const filesJson = (await filesRes.json()) as Array<{ filename: string }>;
+    const filesJson = (await filesRes.json()) as Array<{ filename: string; patch?: string }>;
     for (const f of filesJson) {
       filePaths.push(f.filename);
+      if (typeof f.patch === "string") {
+        filePatches[f.filename] = f.patch;
+      }
     }
     const link = filesRes.headers.get("link") ?? filesRes.headers.get("Link");
     filesUrl = null;
@@ -86,6 +95,7 @@ export async function fetchGithubPullDetails(
     headRef: pullJson.head.ref,
     baseRef: pullJson.base.ref,
     filePaths,
+    filePatches,
     body: typeof pullJson.body === "string" ? pullJson.body : "",
     author: typeof pullJson.user?.login === "string" ? pullJson.user.login : undefined,
   };

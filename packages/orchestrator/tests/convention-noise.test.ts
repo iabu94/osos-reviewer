@@ -108,22 +108,28 @@ describe("actionable severity helpers", () => {
 });
 
 describe("nit-only and mixed GitHub delivery", () => {
-  it("low/info-only findings: posts NO review, adds completed, removes pending", async () => {
+  it("low/info-only findings: posts the review with minor inline comments, adds pending, removes completed", async () => {
     const gh = fakeGithub();
     const poster = createGithubReviewPoster({ token: "t", fetchImpl: gh.fetchImpl });
     const out = await poster.postReview({
       prUrl,
       result: result([finding("low", "Eager change detection", "src/A.cs"), finding("info", "Confirm naming", "src/B.cs")]),
     });
-    expect(out).toMatchObject({ status: "skipped", label: ORP_REVIEW_COMPLETED_LABEL });
-    expect(reviewPosts(gh.calls)).toHaveLength(0);
+    expect(out).toMatchObject({ status: "created", label: ORP_REVIEW_PENDING_LABEL });
+    const posts = reviewPosts(gh.calls);
+    expect(posts).toHaveLength(1);
+    const payload = posts[0]!.body as { body: string; comments: Array<{ body: string }> };
+    expect(payload.comments).toHaveLength(2);
+    expect(payload.comments[0]!.body).toContain("**LOW**");
+    expect(payload.comments[1]!.body).toContain("**INFO**");
+    expect(payload.body).toContain("2 comments: 1 low, 1 info.");
     expect(labelOps(gh.calls)).toEqual([
-      `add:${ORP_REVIEW_COMPLETED_LABEL}`,
-      `remove:${ORP_REVIEW_PENDING_LABEL}`,
+      `add:${ORP_REVIEW_PENDING_LABEL}`,
+      `remove:${ORP_REVIEW_COMPLETED_LABEL}`,
     ]);
   });
 
-  it("mixed findings: posts pending review with inline comments only for medium+", async () => {
+  it("mixed findings: posts pending review with inline comments for every severity, most severe first", async () => {
     const gh = fakeGithub();
     const poster = createGithubReviewPoster({ token: "t", fetchImpl: gh.fetchImpl });
     const out = await poster.postReview({
@@ -139,21 +145,24 @@ describe("nit-only and mixed GitHub delivery", () => {
     const posts = reviewPosts(gh.calls);
     expect(posts).toHaveLength(1);
     const payload = posts[0]!.body as { body: string; comments: Array<{ path: string; line: number; body: string }> };
-    expect(payload.comments.map((c) => c.line)).toEqual([10, 40]);
-    expect(payload.comments.some((c) => /LOW|INFO/.test(c.body))).toBe(false);
-    expect(payload.body).toContain("Real bug");
-    expect(payload.body).toContain("<details>");
-    expect(payload.body).toContain("<summary>Minor notes (2)</summary>");
-    expect(payload.body).toContain("Style nit");
-    expect(payload.body).toContain("Minor note");
-    expect(payload.body.indexOf("<details>")).toBeLessThan(payload.body.indexOf("Style nit"));
+    expect(payload.comments.map((c) => c.line)).toEqual([40, 10, 20, 30]);
+    expect(payload.comments.map((c) => c.body.split("\n")[0])).toEqual([
+      "**CRITICAL** — Security issue",
+      "**MEDIUM** — Real bug",
+      "**LOW** — Style nit",
+      "**INFO** — Minor note",
+    ]);
+    expect(payload.body).not.toContain("Real bug");
+    expect(payload.body).not.toContain("Minor notes");
+    expect(payload.body).not.toContain("summary");
+    expect(payload.body).toContain("4 comments: 1 critical, 1 medium, 1 low, 1 info.");
     expect(labelOps(gh.calls)).toEqual([
       `add:${ORP_REVIEW_PENDING_LABEL}`,
       `remove:${ORP_REVIEW_COMPLETED_LABEL}`,
     ]);
   });
 
-  it("threshold low: low nits become actionable, info stays minor", async () => {
+  it("threshold low: low nits are actionable for the label, info is still posted inline", async () => {
     const gh = fakeGithub();
     const poster = createGithubReviewPoster({ token: "t", fetchImpl: gh.fetchImpl, minActionableSeverity: "low" });
     const out = await poster.postReview({
@@ -162,8 +171,7 @@ describe("nit-only and mixed GitHub delivery", () => {
     });
     expect(out.label).toBe(ORP_REVIEW_PENDING_LABEL);
     const payload = reviewPosts(gh.calls)[0]!.body as { body: string; comments: Array<{ line: number }> };
-    expect(payload.comments.map((c) => c.line)).toEqual([10]);
-    expect(payload.body).toContain("<summary>Minor notes (1)</summary>");
+    expect(payload.comments.map((c) => c.line)).toEqual([10, 20]);
   });
 
   it("threshold info restores legacy behavior: every finding is actionable", async () => {
@@ -179,12 +187,16 @@ describe("nit-only and mixed GitHub delivery", () => {
     expect(payload.body).not.toContain("<details>");
   });
 
-  it("threshold high: medium-only review is treated as minor-only", async () => {
+  it("threshold high: medium-only review is posted inline as REQUEST_CHANGES and labelled pending", async () => {
     const gh = fakeGithub();
     const poster = createGithubReviewPoster({ token: "t", fetchImpl: gh.fetchImpl, minActionableSeverity: "high" });
     const out = await poster.postReview({ prUrl, result: result([finding("medium", "Medium", "src/A.cs")]) });
-    expect(out).toMatchObject({ status: "skipped", label: ORP_REVIEW_COMPLETED_LABEL });
-    expect(reviewPosts(gh.calls)).toHaveLength(0);
+    expect(out).toMatchObject({ status: "created", label: ORP_REVIEW_PENDING_LABEL });
+    expect(reviewPosts(gh.calls)).toHaveLength(1);
+    expect(labelOps(gh.calls)).toEqual([
+      "add:" + ORP_REVIEW_PENDING_LABEL,
+      "remove:" + ORP_REVIEW_COMPLETED_LABEL,
+    ]);
   });
 
   it("failed reviews are still posted and never labelled, regardless of threshold", async () => {
@@ -200,7 +212,7 @@ describe("nit-only and mixed GitHub delivery", () => {
   });
 });
 
-describe("buildGithubReviewPayload minor notes", () => {
+describe("buildGithubReviewPayload minor findings", () => {
   const pull = { owner: "acme", repo: "be", headSha: "abc123", filePaths: ["src/A.cs", "src/B.cs"] };
 
   it("omits the Minor notes section when every finding is actionable", () => {
@@ -209,21 +221,19 @@ describe("buildGithubReviewPayload minor notes", () => {
     expect(payload.comments).toHaveLength(1);
   });
 
-  it("minor finding without a line is still listed under Minor notes", () => {
+  it("minor finding without a line is listed in the body", () => {
     const payload = buildGithubReviewPayload(
       result([finding("high", "h", "src/A.cs"), finding("low", "no line nit", "src/B.cs", null)]),
       pull,
     );
     expect(payload.comments).toHaveLength(1);
-    expect(payload.body).toContain("<summary>Minor notes (1)</summary>");
-    expect(payload.body).toContain("no line nit");
+    expect(payload.body).toContain("- **[LOW]** no line nit (`src/B.cs`) — no line");
   });
 
-  it("minor-only payload (defensive) has no inline comments", () => {
+  it("minor-only payload posts the minor finding inline", () => {
     const payload = buildGithubReviewPayload(result([finding("low", "nit", "src/A.cs")]), pull);
-    expect(payload.comments).toHaveLength(0);
-    expect(payload.body).toContain("No findings at or above the actionable severity threshold.");
-    expect(payload.body).toContain("<summary>Minor notes (1)</summary>");
+    expect(payload.comments).toHaveLength(1);
+    expect(payload.body).toContain("1 comment: 1 low.");
   });
 });
 
