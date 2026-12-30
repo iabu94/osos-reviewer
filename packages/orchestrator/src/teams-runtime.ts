@@ -13,6 +13,7 @@ import {
 } from "@osos-reviewer/teams";
 import { createLogger } from "./log.js";
 import {
+  fetchPrBaseBranch,
   listCompanionPulls,
   listOpenPullsForBase,
   resolvePrBranchesViaGithub,
@@ -90,6 +91,14 @@ export async function createTeamsRuntime(
         }
         return resolvePrBranchesViaGithub(url, { token: config.githubToken });
       },
+      getPrBaseBranch: async (url) => {
+        if (!config.githubToken) {
+          throw new Error(
+            "GITHUB_TOKEN is required to re-check the pull request base branch",
+          );
+        }
+        return fetchPrBaseBranch(url, { token: config.githubToken });
+      },
       listCompanionPulls: async (githubRepo) => {
         if (!config.githubToken) {
           throw new Error(
@@ -125,6 +134,7 @@ export async function createTeamsRuntime(
       ? createGithubReviewPoster({
           token: config.githubToken,
           minActionableSeverity: config.githubReviewMinActionableSeverity,
+          repos: config.repos,
         })
       : null;
 

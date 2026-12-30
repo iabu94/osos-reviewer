@@ -105,12 +105,72 @@ describe("buildMergePrompt", () => {
     },
   ];
   const prompt = buildMergePrompt({ request, metadata, outcomes, coverage });
-  it("has guard, findings JSON, no diffs, and zero-finding clusters by name only", () => {
+  it("has guard, findings JSON with ids, no diffs, and zero-finding clusters by name only", () => {
     expect(prompt).toContain(GUARD);
-    expect(prompt).toContain(JSON.stringify(outcomes[0].report!.findings));
+    expect(prompt).toContain(JSON.stringify([{ id: "F1", ...outcomes[0].report!.findings[0] }]));
     expect(prompt).not.toContain("DIFF-OF");
     expect(prompt).toContain("cluster-b");
     expect(prompt).not.toContain(NO_FINDINGS_SUMMARY);
+  });
+  it("asks for duplicate groups of one root cause, not of the same theme", () => {
+    expect(prompt).toContain("duplicateGroups");
+    expect(prompt).toContain("Group findings only when one fix resolves all");
+    expect(prompt).toContain("do not group findings that merely touch the same file, feature, or theme");
+  });
+  it("numbers the host-deduplicated findings passed in", () => {
+    const p = buildMergePrompt({
+      request,
+      metadata,
+      outcomes,
+      coverage,
+      findings: [mkFinding({ title: "One" }), mkFinding({ title: "Two" })],
+    });
+    expect(p).toContain('"id":"F2","category":"other","severity":"low","confidence":"potential","title":"Two"');
+  });
+});
+
+describe("review coverage checklists", () => {
+  const a = mkCluster("a");
+  const cluster = (primaryRepoId: string, companions = metadata.companions) =>
+    buildClusterPrompt({
+      request,
+      metadata: { ...metadata, primaryRepoId, companions },
+      cluster: a,
+      contextPack: "",
+      clusterNames: [a.name],
+      primaryWorktree: "/p",
+      backendRepoIds: ["be"],
+      frontendRepoIds: ["fe"],
+    });
+  it("frontend checklist covers server-side paging in print/export, numbering, page reset and selections", () => {
+    const p = cluster("fe", []);
+    expect(p).toContain("Server-side paging");
+    expect(p).toContain("covers only the current page");
+    expect(p).toContain("row numbers must continue across pages");
+    expect(p).toContain("page index after edit/delete/reload");
+    expect(p).toContain("selections survive page changes and search");
+    expect(p).not.toContain("Backend checklist");
+  });
+  it("backend checklist covers new row kinds, check-then-insert guards and widened validations", () => {
+    const p = cluster("be", []);
+    expect(p).toContain("Backend checklist");
+    expect(p).toContain("new kind of row stored in an existing table");
+    expect(p).toContain("Check-then-insert duplicate guards");
+    expect(p).toContain("which states it now applies to (drafts");
+    expect(p).not.toContain("Server-side paging");
+  });
+  it("cluster prompts ask for one finding per root cause", () => {
+    expect(cluster("be", [])).toContain("Report each root cause once");
+  });
+  it("merge prompt includes the backend checklist when a backend repo is involved", () => {
+    const p = buildMergePrompt({
+      request,
+      metadata: { ...metadata, primaryRepoId: "be" },
+      outcomes: [],
+      coverage: { totalClusters: 0, reviewedClusters: 0, unreviewedFiles: [], excluded: [], truncatedFiles: [] },
+      backendRepoIds: ["be"],
+    });
+    expect(p).toContain("Backend checklist");
   });
 });
 

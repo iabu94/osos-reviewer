@@ -5,6 +5,7 @@ import {
 } from "./github-review.js";
 import type { ReviewLogger } from "./log.js";
 import { detectBranchSyncPr } from "./branch-sync.js";
+import { isBrainDocsOnlyPr } from "./brain-docs.js";
 
 export type GithubWebhookWorker = {
   enqueue(input: {
@@ -37,6 +38,14 @@ export type HandleGithubWebhookOpts = {
   logger?: Pick<ReviewLogger, "info" | "warn" | "error">;
   /** Skip branch-sync / promotion chore PRs (default true). */
   skipBranchSyncPrs?: boolean;
+  /** Skip docs-only PRs whose changed files are all under the top-level `Brain/` folder (default true). */
+  skipBrainDocsPrs?: boolean;
+  /**
+   * Changed file paths of a PR (`owner/repo`, number), used for the docs-only Brain check.
+   * May stop early at the first path outside `Brain/`. When omitted or failing, the PR
+   * is enqueued and runReview applies the same check to the diff before any Claude call.
+   */
+  listPullFilePaths?: (githubRepo: string, number: number) => Promise<string[]>;
 };
 
 const SIGNATURE_PREFIX = "sha256=";
@@ -214,6 +223,29 @@ export async function handleGithubWebhook(
           headRef,
           baseRef,
           matchReason: syncCheck.reason,
+        });
+      }
+    }
+
+    if (opts.skipBrainDocsPrs !== false && opts.listPullFilePaths) {
+      try {
+        const paths = await opts.listPullFilePaths(fullName, number);
+        if (isBrainDocsOnlyPr(paths)) {
+          logger.info("github webhook ignored: docs-only Brain PR", {
+            delivery,
+            repository: fullName,
+            number,
+            files: paths.length,
+          });
+          return ignored("brain_docs_only_pr", { files: paths.length });
+        }
+      } catch (err) {
+        // Fail open: runReview repeats the check on the diff before any Claude call.
+        logger.warn("github webhook: PR file list unavailable for the docs-only Brain check", {
+          delivery,
+          repository: fullName,
+          number,
+          err: err instanceof Error ? err.message : String(err),
         });
       }
     }

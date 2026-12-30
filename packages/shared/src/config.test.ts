@@ -343,4 +343,10 @@ describe("jiraContext", () => {
     expect(loadConfig(baseEnv).skipBranchSyncPrs).toBe(true);
     expect(loadConfig({ ...baseEnv, SKIP_BRANCH_SYNC_PRS: "false" }).skipBranchSyncPrs).toBe(false);
   });
+
+  it("defaults skipBrainDocsPrs to true and honors SKIP_BRAIN_DOCS_PRS=false", () => {
+    expect(loadConfig(baseEnv).skipBrainDocsPrs).toBe(true);
+    expect(loadConfig({ ...baseEnv, SKIP_BRAIN_DOCS_PRS: "true" }).skipBrainDocsPrs).toBe(true);
+    expect(loadConfig({ ...baseEnv, SKIP_BRAIN_DOCS_PRS: "false" }).skipBrainDocsPrs).toBe(false);
+  });
 });

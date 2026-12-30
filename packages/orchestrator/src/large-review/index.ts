@@ -13,13 +13,13 @@ import {
 import type { Pool } from "pg";
 import { runClaudeReview } from "../claude.js";
 import { parseClaudeReviewOutput } from "../parse-claude.js";
-import { parseReviewReport } from "../review-schema.js";
+import { MERGE_OUTPUT_JSON_SCHEMA, parseDuplicateGroups, parseReviewReport } from "../review-schema.js";
 import { buildClusters } from "./cluster.js";
 import { buildContextPack, renderContextPack, type ContextPackDeps } from "./context-pack.js";
 import { computeCoverage, formatCoverage } from "./coverage.js";
-import { mergeReports } from "./merge.js";
+import { mergeReports, type MergeCallResult } from "./merge.js";
 import { buildClusterPrompt } from "./prompts.js";
-import { reviewClusters } from "./run-clusters.js";
+import { reviewClusters, splitClusterInHalves } from "./run-clusters.js";
 import { ClusterTimeoutError, type Cluster, type CoverageInfo, type TriageResult } from "./types.js";
 
 export { excludedFilesManifestLines, triageDiff } from "./triage.js";
@@ -171,35 +171,55 @@ export async function reviewLarge(input: {
   };
 
   /** One Claude call; throws ClusterTimeoutError on timeout, Error on non-zero exit or invalid output. */
-  const callClaude = async (prompt: string, opts: { keepSummary?: boolean } = {}): Promise<ReviewReport> => {
-    const res = await runClaude({ ...input.claude, prompt });
+  const callClaude = async (
+    prompt: string,
+    opts: { keepSummary?: boolean; merge?: boolean } = {},
+  ): Promise<MergeCallResult> => {
+    const res = await runClaude({
+      ...input.claude,
+      prompt,
+      ...(opts.merge ? { jsonSchema: MERGE_OUTPUT_JSON_SCHEMA } : {}),
+    });
     const parsed = res.stdout ? parseClaudeReviewOutput(res.stdout) : undefined;
     addDiagnostics(diagnostics, parsed?.diagnostics);
     if (res.timedOut) throw new ClusterTimeoutError(res.stderr || "Claude call timed out");
     if (res.exitCode !== 0) throw new Error(res.stderr || `Claude exited ${res.exitCode}`);
     if (!parsed || !parsed.ok) throw new Error(parsed?.message ?? "Claude produced no output");
+    const raw = (parsed.raw as { structured_output?: unknown } | undefined)?.structured_output;
+    const extra = opts.merge ? { duplicateGroups: parseDuplicateGroups(raw) } : {};
     if (opts.keepSummary && parsed.report.findings.length === 0) {
       // parseClaudeReviewOutput swaps in NO_FINDINGS_SUMMARY for empty findings; the merge
       // call returns only NEW findings (usually none), so keep its own summary.
-      const raw = (parsed.raw as { structured_output: unknown }).structured_output;
-      return { ...parsed.report, summary: parseReviewReport(raw).summary };
+      return { ...parsed.report, summary: parseReviewReport(raw).summary, ...extra };
     }
-    return parsed.report;
+    return { ...parsed.report, ...extra };
   };
 
   const timedOut = new Set<string>();
+  // Parts of a timed-out cluster that is retried in smaller pieces, by part id.
+  const splitParent = new Map<string, { parent: Cluster; parts: Cluster[] }>();
+  const splitCluster = (c: Cluster): Cluster[] | null => {
+    const parts = splitClusterInHalves(c);
+    for (const p of parts ?? []) splitParent.set(p.id, { parent: c, parts: parts! });
+    return parts;
+  };
   let done = 0;
   const reviewOne = async (c: Cluster): Promise<ReviewReport> => {
     const idx = clusters.indexOf(c) + 1;
+    const label = idx > 0 ? `${idx}/${clusters.length}` : "retry";
+    const split = splitParent.get(c.id);
+    const names = split
+      ? clusterNames.flatMap((n) => (n === split.parent.name ? split.parts.map((p) => p.name) : [n]))
+      : clusterNames;
     const chars = c.files.reduce((n, f) => n + f.chars, 0);
-    log(`large-review: cluster ${idx}/${clusters.length} running (${c.name}, ${c.files.length} files, ${chars} chars)`);
+    log(`large-review: cluster ${label} running (${c.name}, ${c.files.length} files, ${chars} chars)`);
     const started = Date.now();
     const prompt = buildClusterPrompt({
       request,
       metadata,
       cluster: c,
       contextPack: await packFor(c),
-      clusterNames,
+      clusterNames: names,
       totalFiles: triage.reviewable.length,
       primaryWorktree: input.primaryWorktree,
       backendRepoIds,
@@ -214,8 +234,12 @@ export async function reviewLarge(input: {
       log(`large-review: cluster ${done}/${clusters.length} done (${c.name}, ${Date.now() - started}ms, ${chars} chars)`);
       return report;
     } catch (err) {
-      if (err instanceof ClusterTimeoutError) timedOut.add(c.id);
-      else timedOut.delete(c.id);
+      if (err instanceof ClusterTimeoutError) {
+        timedOut.add(c.id);
+        log(
+          `large-review: cluster ${label} timed out (${c.name}, ${Date.now() - started}ms, ${c.files.length} files, ${chars} chars; per-call limit REVIEW_TIMEOUT_MS=${input.claude.timeoutMs})`,
+        );
+      } else timedOut.delete(c.id);
       throw err;
     }
   };
@@ -226,6 +250,9 @@ export async function reviewLarge(input: {
     concurrency: cfg.clusterConcurrency,
     deadlineAt: Date.now() + cfg.totalTimeoutMs,
     log: (m) => log(`large-review: ${m}`),
+    splitCluster,
+    // Start a timeout retry only when a full per-call timeout still fits before the deadline.
+    timeoutRetryMinMs: input.claude.timeoutMs,
   });
   const coverage = computeCoverage({ outcomes, excluded: triage.excluded });
 
@@ -253,10 +280,11 @@ export async function reviewLarge(input: {
     metadata,
     jiraContext: input.jiraContext,
     frontendRepoIds,
+    backendRepoIds,
     primaryWorktree: input.primaryWorktree,
     runMerge: (prompt) => {
       log("large-review: merge");
-      return callClaude(prompt, { keepSummary: true });
+      return callClaude(prompt, { keepSummary: true, merge: true });
     },
     log: (m) => log(`large-review: ${m}`),
   });

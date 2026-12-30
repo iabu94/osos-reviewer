@@ -2,7 +2,11 @@ import "reflect-metadata";
 import { Module } from "@nestjs/common";
 import { NestFactory } from "@nestjs/core";
 import type { NestExpressApplication } from "@nestjs/platform-express";
-import { createTeamsRuntime } from "@osos-reviewer/orchestrator";
+import {
+  createTeamsRuntime,
+  isBrainDocsPath,
+  listPullFilePaths,
+} from "@osos-reviewer/orchestrator";
 import { RuntimeShutdownService } from "./runtime-shutdown.service.js";
 import { GithubController } from "./github.controller.js";
 import { TeamsController } from "./teams.controller.js";
@@ -14,6 +18,8 @@ import {
   GITHUB_WEBHOOK_SECRET,
   GITHUB_WEBHOOK_REPOS,
   GITHUB_WEBHOOK_SKIP_BRANCH_SYNC,
+  GITHUB_WEBHOOK_SKIP_BRAIN_DOCS,
+  GITHUB_WEBHOOK_LIST_PULL_FILES,
 } from "./review-tokens.js";
 
 async function bootstrap(): Promise<void> {
@@ -49,6 +55,22 @@ async function bootstrap(): Promise<void> {
       {
         provide: GITHUB_WEBHOOK_SKIP_BRANCH_SYNC,
         useValue: runtime.config.skipBranchSyncPrs,
+      },
+      {
+        provide: GITHUB_WEBHOOK_SKIP_BRAIN_DOCS,
+        useValue: runtime.config.skipBrainDocsPrs !== false,
+      },
+      {
+        provide: GITHUB_WEBHOOK_LIST_PULL_FILES,
+        // Without a token the webhook enqueues and runReview skips docs-only Brain PRs on the diff.
+        useValue: runtime.config.githubToken
+          ? (githubRepo: string, number: number) =>
+              listPullFilePaths(githubRepo, number, {
+                token: runtime.config.githubToken!,
+                // Stop at the first file outside Brain/: the PR is then reviewed.
+                stopWhen: (path) => !isBrainDocsPath(path),
+              })
+          : null,
       },
       RuntimeShutdownService,
     ],

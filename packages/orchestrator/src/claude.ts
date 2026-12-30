@@ -28,6 +28,8 @@ export async function runClaudeReview(opts: {
   env?: NodeJS.ProcessEnv;
   cwd?: string;
   addDirs?: string[];
+  /** Structured-output schema; defaults to the review report schema. */
+  jsonSchema?: object;
 }): Promise<{
   exitCode: number;
   stdout: string;
@@ -57,7 +59,7 @@ export async function runClaudeReview(opts: {
       "--permission-mode",
       "dontAsk",
       "--json-schema",
-      JSON.stringify(REVIEW_OUTPUT_JSON_SCHEMA),
+      JSON.stringify(opts.jsonSchema ?? REVIEW_OUTPUT_JSON_SCHEMA),
       "--mcp-config",
       configPath,
       "--strict-mcp-config",

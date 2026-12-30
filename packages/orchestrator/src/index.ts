@@ -15,6 +15,8 @@ export type { CoverageInfo, LargeReviewResult, TriageResult } from "./large-revi
 export type { ReviewDeps, PrBranches } from "./review.js";
 export {
   fetchGithubPullDetails,
+  fetchPrBaseBranch,
+  listPullFilePaths,
   resolvePrBranchesViaGithub,
 } from "./github-pr.js";
 export type { GithubPullDetails } from "./github-pr.js";
@@ -67,3 +69,9 @@ export {
   isLongLivedBranch,
   type BranchSyncDetection,
 } from "./branch-sync.js";
+
+export {
+  BRAIN_DOCS_FOLDER,
+  isBrainDocsOnlyPr,
+  isBrainDocsPath,
+} from "./brain-docs.js";

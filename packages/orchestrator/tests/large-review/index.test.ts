@@ -5,6 +5,7 @@ import type { EmbeddingProvider } from "@osos-reviewer/knowledge";
 import type { Pool } from "pg";
 import { describe, expect, it, vi } from "vitest";
 import { reviewLarge, shouldUseLargeReview } from "../../src/large-review/index.js";
+import { MERGE_OUTPUT_JSON_SCHEMA } from "../../src/review-schema.js";
 import type { FileDiff, TriageResult } from "../../src/large-review/types.js";
 import { metadata, request } from "./helpers.js";
 
@@ -153,12 +154,68 @@ describe("reviewLarge", () => {
     expect(r.report.summary).toContain("Reviewed 2 of 3 clusters");
   });
 
-  it("fails with claude_timeout when every cluster times out", async () => {
+  it("fails with claude_timeout when every cluster times out, after one split retry each", async () => {
     const runClaude = vi.fn(async () => ({ exitCode: 124, stdout: "", stderr: "", timedOut: true }));
-    const { input } = baseInput(runClaude);
+    const { input, logs } = baseInput(runClaude);
+    const r = await reviewLarge(input);
+    expect(r).toMatchObject({ status: "failed", error: { code: "claude_timeout" } });
+    // 3 clusters, each retried once as 2 halves; halves are not retried again.
+    expect(runClaude).toHaveBeenCalledTimes(9);
+    expect(logs.some((l) => /cluster 1\/3 timed out \(src\/a, \d+ms, 10 files/.test(l))).toBe(true);
+    expect(logs.filter((l) => l.includes("retrying after timeout as 2 smaller clusters"))).toHaveLength(3);
+  });
+
+  it("retries a timed-out cluster as two halves and reviews every file", async () => {
+    const seen: string[] = [];
+    const runClaude = vi.fn(async ({ prompt }: { prompt: string }) => {
+      const name = clusterOf(prompt);
+      if (name) seen.push(name);
+      if (name === "src/b") return { exitCode: 124, stdout: "", stderr: "timed out", timedOut: true };
+      if (name) return ok(envelopeFor(name));
+      return ok({ ...successFinding, structured_output: { summary: "merged", findings: [], duplicateGroups: [] } });
+    });
+    const { input, logs } = baseInput(runClaude);
+    const r = await reviewLarge(input);
+    expect(r.status).toBe("completed");
+    if (r.status !== "completed") return;
+    expect(seen).toEqual(expect.arrayContaining(["src/b", "src/b (retry 1/2)", "src/b (retry 2/2)"]));
+    expect(r.coverage.unreviewedFiles).toEqual([]);
+    expect(r.coverage.reviewedClusters).toBe(4);
+    expect(logs.some((l) => l.includes("cluster retry running (src/b (retry 1/2), 5 files"))).toBe(true);
+    // A half's prompt lists its sibling half, not the original cluster, as another cluster.
+    const halfPrompt = runClaude.mock.calls.map((c) => c[0].prompt).find((p) => clusterOf(p) === "src/b (retry 1/2)")!;
+    expect(halfPrompt).toMatch(/Other clusters \(do not review\): src\/a, src\/b \(retry 2\/2\), src\/c/);
+  });
+
+  it("does not retry a timed-out cluster when a full per-call timeout no longer fits before the deadline", async () => {
+    const runClaude = vi.fn(async () => ({ exitCode: 124, stdout: "", stderr: "", timedOut: true }));
+    // Per-call timeout (1000ms) is longer than the whole review budget.
+    const { input, logs } = baseInput(runClaude, triage30(), mkConfig({ totalTimeoutMs: 500, clusterConcurrency: 3 }));
     const r = await reviewLarge(input);
     expect(r).toMatchObject({ status: "failed", error: { code: "claude_timeout" } });
     expect(runClaude).toHaveBeenCalledTimes(3);
+    expect(logs.filter((l) => l.includes("timeout retry skipped"))).toHaveLength(3);
+  });
+
+  it("asks the merge call for duplicate groups and collapses them", async () => {
+    const runClaude = vi.fn(async ({ prompt }: { prompt: string; jsonSchema?: unknown }) => {
+      const name = clusterOf(prompt);
+      if (name) return ok(envelopeFor(name));
+      return ok({
+        ...successFinding,
+        structured_output: { summary: "merged", findings: [], duplicateGroups: [["F1", "F3"]] },
+      });
+    });
+    const { input, logs } = baseInput(runClaude);
+    const r = await reviewLarge(input);
+    expect(r.status).toBe("completed");
+    if (r.status !== "completed") return;
+    const mergeCall = runClaude.mock.calls.find((c) => clusterOf(c[0].prompt) === null)!;
+    expect(mergeCall[0].jsonSchema).toBe(MERGE_OUTPUT_JSON_SCHEMA);
+    expect(mergeCall[0].prompt).toContain('"id":"F1"');
+    expect(r.report.findings).toHaveLength(2);
+    expect(r.report.summary.startsWith("merged")).toBe(true);
+    expect(logs.some((l) => l.includes("collapsed 1 duplicate finding(s) reported for the same root cause"))).toBe(true);
   });
 
   it("fails with claude_failed when every cluster exits non-zero", async () => {

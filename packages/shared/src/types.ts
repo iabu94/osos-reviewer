@@ -125,6 +125,11 @@ export interface AppConfig {
   stackedPrScoping: boolean;
   /** Skip branch-sync / promotion chore PRs in GitHub webhooks (default true). */
   skipBranchSyncPrs: boolean;
+  /**
+   * Skip docs-only PRs whose changed files are all under the top-level `Brain/` folder,
+   * before any Claude call, in GitHub webhooks and in runReview (default true).
+   */
+  skipBrainDocsPrs?: boolean;
   /** Read-only ososerp-toolbox reference context for reviews. Absent means disabled. */
   toolboxContext?: ToolboxContextConfig;
   /** Optional Jira story context for reviews. Absent means not configured. */
@@ -171,6 +176,13 @@ export interface ReviewMetadata {
    * scoped to the commits on top of that parent PR.
    */
   stackedParent?: StackedParentRef;
+  /**
+   * Set when the review was skipped on purpose before any Claude call (a clean skip,
+   * not a failure). Nothing is posted to GitHub and no label is applied.
+   */
+  skipReason?: "brain_docs_only";
+  /** Set when the PR base branch changed during the review and it was restarted once against the new base. */
+  baseBranchChangedFrom?: string;
   largeReview?: {
     clusters: number;
     reviewedClusters: number;

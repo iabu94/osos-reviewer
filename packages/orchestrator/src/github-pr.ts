@@ -101,6 +101,81 @@ export async function fetchGithubPullDetails(
   };
 }
 
+/**
+ * Current base branch of a pull request (`GET /repos/{owner}/{repo}/pulls/{n}` only,
+ * no file listing). Used to notice a base-branch change during a review.
+ */
+export async function fetchPrBaseBranch(
+  prUrl: string,
+  opts: { token: string; fetchImpl?: typeof fetch },
+): Promise<string> {
+  const { owner, repo, number } = parsePrUrl(prUrl);
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const res = await fetchImpl(
+    `https://api.github.com/repos/${owner}/${repo}/pulls/${number}`,
+    { headers: githubHeaders(opts.token) },
+  );
+  if (!res.ok) {
+    throw new Error(`GitHub pull request lookup failed with status ${res.status}`);
+  }
+  const json = (await res.json()) as { base?: { ref?: string } };
+  const ref = json.base?.ref;
+  if (typeof ref !== "string" || !ref) {
+    throw new Error("GitHub pull request lookup returned no base branch");
+  }
+  return ref;
+}
+
+/**
+ * Changed file paths of a pull request, page by page (100 per page). Stops early and
+ * returns the paths seen so far as soon as `stopWhen` matches a path, so a caller that
+ * only needs to know whether any file is outside a folder usually needs one request.
+ */
+export async function listPullFilePaths(
+  githubRepo: string,
+  number: number,
+  opts: {
+    token: string;
+    fetchImpl?: typeof fetch;
+    stopWhen?: (path: string) => boolean;
+    maxPages?: number;
+  },
+): Promise<string[]> {
+  const [owner, repo] = githubRepo.split("/");
+  if (!owner || !repo) {
+    throw new Error(`Invalid githubRepo "${githubRepo}"; expected owner/repo`);
+  }
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const maxPages = opts.maxPages ?? 30;
+  const paths: string[] = [];
+  let url: string | null =
+    `https://api.github.com/repos/${owner}/${repo}/pulls/${number}/files?per_page=100`;
+  for (let page = 0; url && page < maxPages; page++) {
+    const res: Response = await fetchImpl(url, { headers: githubHeaders(opts.token) });
+    if (!res.ok) {
+      throw new Error(`GitHub pull request files lookup failed with status ${res.status}`);
+    }
+    const json = (await res.json()) as Array<{ filename?: string }>;
+    for (const f of json) {
+      if (typeof f.filename !== "string") continue;
+      paths.push(f.filename);
+      if (opts.stopWhen?.(f.filename)) {
+        return paths;
+      }
+    }
+    const link = res.headers.get("link") ?? res.headers.get("Link");
+    const next = link
+      ?.split(",")
+      .map((part) => part.trim())
+      .find((part) => part.includes('rel="next"'));
+    url = next?.match(/<([^>]+)>/)?.[1] ?? null;
+    if (url && page + 1 >= maxPages) {
+      throw new Error(`GitHub pull request has more than ${maxPages * 100} files`);
+    }
+  }
+  return paths;
+}
+
 export async function resolvePrBranchesViaGithub(
   prUrl: string,
   opts: { token: string; fetchImpl?: typeof fetch },

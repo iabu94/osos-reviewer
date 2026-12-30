@@ -7,6 +7,8 @@ import {
   payloadFromPlan,
   planGithubReview,
   reviewIdMarker,
+  unreviewedFileCount,
+  type ConfiguredRepoRef,
   type GithubReviewPayload,
   type GithubReviewPlan,
   type UnplacedFinding,
@@ -141,6 +143,11 @@ export function createGithubReviewPoster(opts: {
   fetchImpl?: typeof fetch;
   /** Minimum severity required for orp-review:pending (default `medium`). Does not affect which findings are posted inline. */
   minActionableSeverity?: FindingSeverity;
+  /**
+   * Configured repos (REPOS_JSON). Findings tagged with a repo id or role (e.g. `be`,
+   * `frontend`) that resolves to the PR's repository are placed inline like untagged ones.
+   */
+  repos?: readonly ConfiguredRepoRef[];
 }): GithubReviewPoster {
   const fetchImpl = opts.fetchImpl ?? fetch;
   const minActionableSeverity =
@@ -163,10 +170,24 @@ export function createGithubReviewPoster(opts: {
       };
       const base = { title: details.title, headSha: details.headSha };
 
+      if (result.status === "completed" && result.metadata?.skipReason) {
+        // Intentionally skipped before any Claude call (e.g. a docs-only Brain PR):
+        // a clean skip, like a webhook-ignored PR. No review, no label.
+        return { status: "skipped", ...base, label: null };
+      }
+
       if (result.status !== "completed") {
         // Failed reviews: post the failure COMMENT review, never label.
         const posted = await postCommentReview(details, result);
         return { ...posted, label: null };
+      }
+
+      if (!hasFindings(result) && unreviewedFileCount(result) > 0) {
+        // No findings, but part of the PR was not reviewed (clusters timed out or
+        // failed): not a clean result. Post a short COMMENT review and mark pending.
+        const posted = await postCommentReview(details, result);
+        await applyLabelState(target, ORP_REVIEW_PENDING_LABEL);
+        return { ...posted, label: ORP_REVIEW_PENDING_LABEL };
       }
 
       if (!hasFindings(result)) {
@@ -357,11 +378,14 @@ export function createGithubReviewPoster(opts: {
     const isCompletedWithFindings =
       result.status === "completed" && hasFindings(result);
     const plan = isCompletedWithFindings
-      ? planGithubReview(result, details)
+      ? planGithubReview(result, details, { repos: opts.repos })
       : null;
     let payload: GithubReviewPayload = plan
       ? payloadFromPlan(plan)
-      : buildGithubReviewPayload(result, details, { minActionableSeverity });
+      : buildGithubReviewPayload(result, details, {
+          minActionableSeverity,
+          repos: opts.repos,
+        });
     if (plan) {
       payload = { ...payload, event: await reviewEventFor(details) };
     }
