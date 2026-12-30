@@ -147,10 +147,10 @@ describe("nit-only and mixed GitHub delivery", () => {
     const payload = posts[0]!.body as { body: string; comments: Array<{ path: string; line: number; body: string }> };
     expect(payload.comments.map((c) => c.line)).toEqual([40, 10, 20, 30]);
     expect(payload.comments.map((c) => c.body.split("\n")[0])).toEqual([
-      "**CRITICAL** — Security issue",
-      "**MEDIUM** — Real bug",
-      "**LOW** — Style nit",
-      "**INFO** — Minor note",
+      "[OR] **CRITICAL** — Security issue",
+      "[OR] **MEDIUM** — Real bug",
+      "[OR] **LOW** — Style nit",
+      "[OR] **INFO** — Minor note",
     ]);
     expect(payload.body).not.toContain("Real bug");
     expect(payload.body).not.toContain("Minor notes");

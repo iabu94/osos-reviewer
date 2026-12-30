@@ -3,6 +3,7 @@ import { NO_FINDINGS_SUMMARY, type ReviewFinding } from "@osos-reviewer/shared";
 import {
   buildGithubReviewPayload,
   parseRightSideHunks,
+  withOrPrefix,
   reviewIdMarker,
 } from "../src/github-review-markdown.js";
 
@@ -197,14 +198,14 @@ describe("buildGithubReviewPayload", () => {
       pull,
     );
     expect(payload.body).toBe(
-      `${reviewIdMarker("rev6")}\n\n4 comments: 1 medium, 2 low, 1 info.`,
+      `${reviewIdMarker("rev6")}\n\n[OR] 4 comments: 1 medium, 2 low, 1 info.`,
     );
     expect(payload.comments).toHaveLength(4);
     expect(payload.comments.map((c) => c.body.split("\n")[0])).toEqual([
-      "**MEDIUM** — m",
-      "**LOW** — l1",
-      "**LOW** — l2",
-      "**INFO** — i",
+      "[OR] **MEDIUM** — m",
+      "[OR] **LOW** — l1",
+      "[OR] **LOW** — l2",
+      "[OR] **INFO** — i",
     ]);
   });
 
@@ -252,7 +253,7 @@ describe("buildGithubReviewPayload", () => {
       [
         reviewIdMarker("rev8"),
         "",
-        "4 comments: 4 medium.",
+        "[OR] 4 comments: 4 medium.",
         "",
         "Not posted inline (3):",
         "- **[MEDIUM]** fe issue (acme/fe:`src/A.cs:1`) — cross-repo",
@@ -361,5 +362,66 @@ describe("buildGithubReviewPayload", () => {
     expect(payload.comments).toHaveLength(20);
     expect(payload.body).toContain("Not posted inline (5):");
     expect(payload.body).toContain("over the 20 inline comment cap");
+  });
+});
+
+describe("OR reviewer prefix", () => {
+  it("prefixes inline comments, keeping the severity tag", () => {
+    const payload = buildGithubReviewPayload(
+      {
+        reviewId: "revp1",
+        status: "completed",
+        report: {
+          summary: "s",
+          findings: [finding({ title: "title", severity: "medium", filePath: "src/A.cs", lineStart: 3 })],
+        },
+      },
+      pull,
+    );
+    expect(payload.comments[0]!.body.startsWith("[OR] **MEDIUM** — title")).toBe(true);
+  });
+
+  it("prefixes the counts line after the hidden marker, and not the unplaced bullets", () => {
+    const payload = buildGithubReviewPayload(
+      {
+        reviewId: "revp2",
+        status: "completed",
+        report: {
+          summary: "s",
+          findings: [
+            finding({ title: "ok", filePath: "src/A.cs", lineStart: 3 }),
+            finding({ title: "no line", filePath: "src/B.cs", lineStart: null }),
+          ],
+        },
+      },
+      pull,
+    );
+    const lines = payload.body.split("\n");
+    expect(lines[0]).toBe(reviewIdMarker("revp2"));
+    expect(lines[2]).toBe("[OR] 2 comments: 2 medium.");
+    expect(payload.body).toContain("- **[MEDIUM]** no line (" + String.fromCharCode(96) + "src/B.cs" + String.fromCharCode(96) + ") — no line");
+    expect(payload.body.match(/\[OR\]/g)).toHaveLength(1);
+  });
+
+  it("prefixes failed and clean bodies after the heading", () => {
+    const failed = buildGithubReviewPayload(
+      { reviewId: "revp3", status: "failed", error: { code: "claude_failed", message: "boom" } },
+      pull,
+    );
+    expect(failed.body.split("\n").slice(0, 2)).toEqual(["## [OR] Code review failed", reviewIdMarker("revp3")]);
+    const clean = buildGithubReviewPayload(
+      { reviewId: "revp4", status: "completed", report: { summary: "ok", findings: [] } },
+      pull,
+    );
+    expect(clean.body.split("\n").slice(0, 2)).toEqual(["## [OR] Code review complete", reviewIdMarker("revp4")]);
+  });
+
+  it("never doubles the prefix", () => {
+    expect(withOrPrefix("[OR] 3 comments: 1 medium, 2 low.")).toBe("[OR] 3 comments: 1 medium, 2 low.");
+    expect(withOrPrefix("[OR] **LOW** — t")).toBe("[OR] **LOW** — t");
+    expect(withOrPrefix("## [OR] Code review failed")).toBe("## [OR] Code review failed");
+    expect(withOrPrefix("[OR]")).toBe("[OR]");
+    expect(withOrPrefix("[ORX] title")).toBe("[OR] [ORX] title");
+    expect(withOrPrefix("3 comments: 1 medium, 2 low.")).toBe("[OR] 3 comments: 1 medium, 2 low.");
   });
 });

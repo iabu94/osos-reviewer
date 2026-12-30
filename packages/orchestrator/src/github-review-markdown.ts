@@ -47,6 +47,27 @@ export function partitionFindings(
   return { actionable, minor };
 }
 
+/**
+ * Reviewer prefix for every comment OR posts to GitHub (review bodies and
+ * inline comments). Plain text, followed by one space.
+ */
+export const OR_REVIEW_PREFIX = "[OR]";
+
+/**
+ * Put `[OR] ` at the start of the visible text. A leading Markdown heading
+ * marker stays first (`## [OR] Code review failed`). Text that already has the
+ * prefix is returned unchanged, so it is never doubled.
+ */
+export function withOrPrefix(text: string): string {
+  const heading = /^(#{1,6}\s+)([\s\S]*)$/.exec(text);
+  const lead = heading ? heading[1]! : "";
+  const rest = heading ? heading[2]! : text;
+  if (rest === OR_REVIEW_PREFIX || rest.startsWith(`${OR_REVIEW_PREFIX} `)) {
+    return text;
+  }
+  return `${lead}${OR_REVIEW_PREFIX} ${rest}`;
+}
+
 export function reviewIdMarker(reviewId: string): string {
   return `${GITHUB_REVIEW_MARKER_PREFIX}${reviewId} -->`;
 }
@@ -186,7 +207,7 @@ function locateFinding(
 
 function inlineCommentBody(finding: ReviewFinding): string {
   const lines = [
-    `**${finding.severity.toUpperCase()}** — ${finding.title}`,
+    withOrPrefix(`**${finding.severity.toUpperCase()}** — ${finding.title}`),
     finding.evidence,
   ];
   if (finding.suggestedAction) {
@@ -277,7 +298,8 @@ export function renderReviewBody(
   plan: Pick<GithubReviewPlan, "marker" | "countsLine">,
   unplaced: readonly UnplacedFinding[],
 ): string {
-  const parts = [plan.marker, "", plan.countsLine];
+  // The hidden marker stays first and unchanged so retry dedup still works.
+  const parts = [plan.marker, "", withOrPrefix(plan.countsLine)];
   if (unplaced.length > 0) {
     parts.push(
       "",
@@ -368,7 +390,7 @@ export function buildGithubReviewPayload(
       commit_id: pull.headSha,
       event: "COMMENT",
       body: [
-        "## Code review failed",
+        withOrPrefix("## Code review failed"),
         marker,
         "",
         code,
@@ -384,7 +406,7 @@ export function buildGithubReviewPayload(
       commit_id: pull.headSha,
       event: "COMMENT",
       body: [
-        "## Code review complete",
+        withOrPrefix("## Code review complete"),
         marker,
         "",
         NO_FINDINGS_SUMMARY,
