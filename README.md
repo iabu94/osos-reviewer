@@ -118,7 +118,7 @@ curl -s http://localhost:11434/v1/embeddings \
 | `TEAMS_WEBHOOK_PORT` | `3080` |
 | `GITHUB_TOKEN` | resolves PR head/base via GitHub API (required for Teams path) |
 | `GITHUB_WEBHOOK_SECRET` | secret of the GitHub repository webhook for `POST /github-hook`; when unset the endpoint returns `401` for every request |
-| `GITHUB_REVIEW_MIN_ACTIONABLE_SEVERITY` | `medium` — minimum finding severity (`info`, `low`, `medium`, `high`, `critical`) that is posted inline and marks a PR `orp-review:pending`; set `low` to restore posting every finding |
+| `GITHUB_REVIEW_MIN_ACTIONABLE_SEVERITY` | `medium` — accepted for compatibility but no longer used for delivery: every finding (any severity) is posted inline, and any finding makes the review `REQUEST_CHANGES` and marks the PR `orp-review:pending` |
 | `MAX_CONCURRENT_REVIEWS` | `2` |
 | `REVIEW_RETRY_MAX` | `2` |
 | `NGROK_AUTHTOKEN` | required only for `docker compose --profile tunnel` |
@@ -303,18 +303,24 @@ GitHub can trigger reviews directly by sending repository webhooks to `POST /git
 
 ## GitHub PR review delivery
 
-When `GITHUB_TOKEN` is set and `GITHUB_REVIEW_DELIVERY` is not `false`, the Teams worker also posts a GitHub **`COMMENT`** pull-request review to the trigger PR (never `APPROVE` / `REQUEST_CHANGES`). Delivery order is GitHub then Teams.
+When `GITHUB_TOKEN` is set and `GITHUB_REVIEW_DELIVERY` is not `false`, the Teams worker also posts a GitHub pull-request review to the trigger PR: **`REQUEST_CHANGES`** when a completed review has at least one finding, otherwise **`COMMENT`**. It never posts `APPROVE`. Delivery order is GitHub then Teams.
 
-- **Summary body** includes the review summary (or exact `NO_FINDINGS_SUMMARY` / failure code) plus an HTML marker `<!-- review-orchestrator:reviewId=… -->` used for idempotent skip on retries.
-- **Actionable findings** are findings whose severity is at or above `GITHUB_REVIEW_MIN_ACTIONABLE_SEVERITY` (default `medium`). Findings below it (`low`/`info` by default) are minor notes.
-- **Inline comments** (max 20) only for actionable findings whose path is on the PR files list, with a positive `lineStart`, and whose `repo` matches the trigger PR (`owner/repo` or bare `repo`) or is omitted. Cross-repo / missing-line findings stay in the review body only.
-- When a review is posted, minor notes are kept out of inline comments and listed in a collapsed `<details>` **Minor notes** section of the review body.
+- **Review event**
+  - Review `completed` **with at least one finding** (any severity, including `low`/`info`) → `REQUEST_CHANGES`. A requested-changes review stays in effect on the PR until it is dismissed or superseded by a later review from the same reviewer.
+  - GitHub does not allow `REQUEST_CHANGES` on the reviewer's own pull request. When the PR author is the token user (checked with `GET /user`), the review is posted as `COMMENT` instead. If GitHub still rejects `REQUEST_CHANGES` with `422` because it is the reviewer's own PR, the same review is re-posted as `COMMENT`. Either way the inline comments are kept. This fallback is separate from the handling of unplaceable inline comments below.
+  - Review `failed` → the failure review is posted as `COMMENT`, unchanged.
+- **Review body** is minimal. For a completed review with findings it contains only the hidden HTML marker `<!-- review-orchestrator:reviewId=… -->` (used for idempotent skip on retries, including `REQUEST_CHANGES` reviews) and one line with the finding counts by severity, for example `7 comments: 1 medium, 4 low, 2 info.`. The model summary and the repeated findings list are no longer included; the full summary is still stored and still sent to Teams. Completed reviews with no findings and failed reviews keep their previous bodies.
+- **Inline comments**: every finding, minor (`low`/`info`) findings included, is posted as an inline comment on its file and line, with its severity tag (e.g. `**LOW**`). This includes reviews whose findings are all minor. At most 20 inline comments are posted; findings are ordered by severity (critical first) before the cap is applied, so the most important findings are placed first.
+- **Findings that cannot be placed inline** are listed in the review body, one concise bullet each with the reason: cross-repo findings, findings without a file path or line, files not in the PR, lines outside the PR diff, findings over the 20 comment cap, and comments GitHub rejected.
+  - Before posting, each finding's line is checked against the file patches returned by the pulls files API, so lines outside the diff go to the body instead of making GitHub reject the review. A multi-line range whose end line is outside the start line's hunk is posted as a single-line comment. Files without a patch (binary or very large) are not pre-checked.
+  - GitHub rejects the whole review (`422`) when one inline comment cannot be placed. The poster then isolates the rejected comments with pending probe reviews (created without an `event`, so they are never submitted, and deleted right after), re-posts the review with the accepted comments still inline, and lists only the rejected ones in the body. If that still fails, it posts the review without inline comments and lists them all in the body.
 - **Labels** use a two-state `orp-review:*` workflow (all via the GitHub REST labels API):
-  - Review `completed` **with at least one actionable finding** → one `COMMENT` review (summary + inline comments for actionable findings) is posted, `orp-review:pending` is added and `orp-review:completed` is removed if present.
-  - Review `completed` **with no actionable findings** (no findings, or only minor notes such as `low`/`info`) → **no** GitHub review is posted; `orp-review:completed` is added and `orp-review:pending` is removed if present.
+  - Review `completed` **with at least one finding** (any severity) → one `REQUEST_CHANGES` review (or `COMMENT` on the reviewer's own PR) with inline comments is posted, `orp-review:pending` is added and `orp-review:completed` is removed if present.
+  - Review `completed` **with no findings** → **no** GitHub review is posted; `orp-review:completed` is added and `orp-review:pending` is removed if present.
   - Review `failed` → the failure `COMMENT` review is posted as before and **no** `orp-review:*` label is applied.
   - Idempotent skip retries (review already posted for this `reviewId`) apply the same label state. Removing a label that is not on the PR (`404`) is ignored.
   - The labels replace the former `ai-review:completed` label.
+  - `GITHUB_REVIEW_MIN_ACTIONABLE_SEVERITY` no longer changes delivery: every finding is posted inline and any finding marks the PR pending.
 - Local CLI `runReview` does **not** post to GitHub; only the worker path (Teams or GitHub webhook) does.
 - Set `GITHUB_REVIEW_DELIVERY=false` to keep Teams-only delivery.
 
