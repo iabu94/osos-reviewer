@@ -19,6 +19,8 @@ import {
   GITHUB_WEBHOOK_REPOS,
   GITHUB_WEBHOOK_SECRET,
   GITHUB_WEBHOOK_SKIP_BRANCH_SYNC,
+  GITHUB_WEBHOOK_SKIP_BRAIN_DOCS,
+  GITHUB_WEBHOOK_LIST_PULL_FILES,
   TEAMS_WEBHOOK_LOGGER,
   TEAMS_WEBHOOK_WORKER,
 } from "./review-tokens.js";
@@ -36,6 +38,12 @@ export class GithubController {
     @Optional()
     @Inject(GITHUB_WEBHOOK_SKIP_BRANCH_SYNC)
     private readonly skipBranchSyncPrs = true,
+    @Optional()
+    @Inject(GITHUB_WEBHOOK_SKIP_BRAIN_DOCS)
+    private readonly skipBrainDocsPrs = true,
+    @Optional()
+    @Inject(GITHUB_WEBHOOK_LIST_PULL_FILES)
+    private readonly listPullFilePaths?: ((githubRepo: string, number: number) => Promise<string[]>) | null,
   ) {}
 
   @Post("github-hook")
@@ -62,6 +70,8 @@ export class GithubController {
           worker: this.worker,
           logger: this.logger,
           skipBranchSyncPrs: this.skipBranchSyncPrs,
+          skipBrainDocsPrs: this.skipBrainDocsPrs,
+          ...(this.listPullFilePaths ? { listPullFilePaths: this.listPullFilePaths } : {}),
         },
       );
     } catch (err) {

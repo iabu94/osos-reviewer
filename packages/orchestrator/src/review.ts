@@ -41,6 +41,7 @@ import {
   type ToolboxPull,
 } from "./toolbox-context.js";
 import { formatCoverage } from "./large-review/coverage.js";
+import { brainDocsSkipSummary, isBrainDocsOnlyPr } from "./brain-docs.js";
 import {
   noReviewableReport,
   reviewLarge,
@@ -69,6 +70,11 @@ export type ReviewDeps = {
   mcpServerCommand: string;
   mcpServerArgs: string[];
   getPrBranches: (prUrl: string) => Promise<PrBranches>;
+  /**
+   * Current base branch of the PR (a light GitHub lookup), used to detect a base change
+   * during the review. Falls back to getPrBranches when omitted.
+   */
+  getPrBaseBranch?: (prUrl: string) => Promise<string>;
   listRemoteBranches: (repoPath: string) => Promise<string[]>;
   /**
    * Recent PRs of a companion repo (`owner/repo`), for companion PR matching.
@@ -216,10 +222,85 @@ function tryDiagnosticsFromStdout(stdout: string) {
   return parsed.diagnostics;
 }
 
+/** The PR base branch changed while a review attempt was running. */
+type BaseBranchChanged = { kind: "base_branch_changed"; from: string; to: string };
+
+function isBaseBranchChanged(
+  value: ReviewResult | BaseBranchChanged,
+): value is BaseBranchChanged {
+  return (value as BaseBranchChanged).kind === "base_branch_changed";
+}
+
+/**
+ * Current base branch of the PR, re-read from GitHub. Fail open: undefined when the
+ * lookup fails, so a transient error never fails or restarts a review.
+ */
+async function currentPrBaseBranch(
+  prUrl: string,
+  deps: ReviewDeps,
+): Promise<string | undefined> {
+  try {
+    const base = deps.getPrBaseBranch
+      ? await deps.getPrBaseBranch(prUrl)
+      : (await deps.getPrBranches(prUrl)).targetBranch;
+    return typeof base === "string" && base.length > 0 ? base : undefined;
+  } catch (err) {
+    deps.logger?.warn("PR base branch re-check failed; continuing with the resolved base", {
+      err: err instanceof Error ? err.message : String(err),
+    });
+    return undefined;
+  }
+}
+
+/**
+ * Review a PR. The PR base branch is re-read from GitHub shortly before the diff is
+ * computed and again once the review finished (before a cluster-limit failure or any
+ * result is handed back for posting). If the author changed the base meanwhile, the
+ * review is restarted once against the new base.
+ */
 export async function runReview(
   request: ReviewRequest,
   deps: ReviewDeps,
 ): Promise<ReviewResult> {
+  const first = await runReviewAttempt(request, deps, { allowBaseRestart: true });
+  let change: BaseBranchChanged | undefined;
+  if (isBaseBranchChanged(first)) {
+    change = first;
+  } else {
+    const resolvedBase = first.metadata?.targetBranch;
+    if (!resolvedBase) {
+      return first;
+    }
+    const current = await currentPrBaseBranch(request.prUrl, deps);
+    if (!current || current === resolvedBase) {
+      return first;
+    }
+    change = { kind: "base_branch_changed", from: resolvedBase, to: current };
+  }
+  deps.logger?.warn("PR base branch changed during the review; restarting once against the new base", {
+    from: change.from,
+    to: change.to,
+  });
+  const second = await runReviewAttempt(request, deps, { allowBaseRestart: false });
+  if (isBaseBranchChanged(second)) {
+    // Not reachable: restarts are disabled for the second attempt.
+    return {
+      reviewId: request.reviewId,
+      status: "failed",
+      error: { code: "base_branch_changed", message: `PR base branch changed from ${second.from} to ${second.to}` },
+    };
+  }
+  if (second.metadata) {
+    second.metadata.baseBranchChangedFrom = change.from;
+  }
+  return second;
+}
+
+async function runReviewAttempt(
+  request: ReviewRequest,
+  deps: ReviewDeps,
+  attempt: { allowBaseRestart: boolean },
+): Promise<ReviewResult | BaseBranchChanged> {
   const worktrees: string[] = [];
   const created: Array<{ repoPath: string; worktreePath: string }> = [];
   const toolboxCreated: Array<{ repoPath: string; worktreePath: string }> = [];
@@ -514,6 +595,16 @@ export async function runReview(
       }
     }
 
+    if (attempt.allowBaseRestart) {
+      // The author may change the base right after opening the PR (seconds after the
+      // branches were resolved); diffing against the old base reviews the wrong changes.
+      log("review stage: re-check PR base branch");
+      const currentBase = await currentPrBaseBranch(request.prUrl, deps);
+      if (currentBase && currentBase !== branches.targetBranch) {
+        return { kind: "base_branch_changed", from: branches.targetBranch, to: currentBase };
+      }
+    }
+
     log("review stage: compute focused diff");
     const diff = await focusedDiff({
       worktreePath: primaryWt.worktreePath,
@@ -522,6 +613,33 @@ export async function runReview(
     });
     log("review stage: focused diff ready");
     const triage = triageDiff(diff);
+
+    const changedPaths = [
+      ...triage.reviewable.map((f) => f.path),
+      ...triage.excluded.map((f) => f.path),
+    ];
+    if (deps.config.skipBrainDocsPrs !== false && isBrainDocsOnlyPr(changedPaths)) {
+      // Docs-only Brain PR: a clean skip before any indexing or Claude call.
+      deps.logger?.info("review skipped: docs-only Brain PR", {
+        files: changedPaths.length,
+      });
+      return {
+        reviewId: request.reviewId,
+        status: "completed",
+        metadata: {
+          primaryRepoId: primary.id,
+          primaryBranch: branches.primaryBranch,
+          targetBranch: branches.targetBranch,
+          ticketId,
+          companions: companions.map(({ repo: _repo, ...ref }) => ref),
+          worktrees: [...worktrees],
+          diffChars: diff.length,
+          primaryHeadSha: primaryWt.headSha,
+          skipReason: "brain_docs_only",
+        },
+        report: { summary: brainDocsSkipSummary(changedPaths.length), findings: [] },
+      };
+    }
 
     // Optional Jira story context (fail open: undefined when unconfigured or on any failure).
     let jiraContext: string | undefined;

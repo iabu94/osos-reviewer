@@ -241,3 +241,30 @@ describe("worktree search guidance and checklist scoping in the single-pass prom
     expect(build(backendWithFe)).toContain("Frontend (Angular) checklist");
   });
 });
+
+describe("single-pass review coverage guidance", () => {
+  const build = (metadata: ReviewMetadata) =>
+    buildReviewPrompt({
+      request: { prUrl: "https://github.com/acme/be/pull/1", reviewId: "r" },
+      metadata,
+      diff: "+x\n",
+      primaryWorktree: "/tmp/p",
+      backendRepoIds: ["be"],
+      frontendRepoIds: ["fe"],
+    });
+  const beOnly: ReviewMetadata = { ...minimalMetadata, companions: [] };
+  const feOnly: ReviewMetadata = { ...minimalMetadata, primaryRepoId: "fe", companions: [] };
+
+  it("adds the backend checklist for backend reviews only", () => {
+    expect(build(beOnly)).toContain("Backend checklist");
+    expect(build(beOnly)).toContain("Check-then-insert duplicate guards");
+    expect(build(feOnly)).not.toContain("Backend checklist");
+  });
+  it("adds the server-side paging item to the frontend checklist", () => {
+    expect(build(feOnly)).toContain("Server-side paging");
+    expect(build(beOnly)).not.toContain("Server-side paging");
+  });
+  it("asks for one finding per root cause", () => {
+    expect(build(beOnly)).toContain("Report each root cause once");
+  });
+});

@@ -101,6 +101,33 @@ export const REVIEW_OUTPUT_JSON_SCHEMA = {
   },
 } as const;
 
+/**
+ * Output schema of the large-review merge call: the review report plus
+ * `duplicateGroups`, groups of existing finding ids (F1, F2, ...) that share one root cause.
+ */
+export const MERGE_OUTPUT_JSON_SCHEMA = {
+  type: "object",
+  required: ["summary", "findings", "duplicateGroups"],
+  additionalProperties: false,
+  properties: {
+    ...REVIEW_OUTPUT_JSON_SCHEMA.properties,
+    duplicateGroups: {
+      type: "array",
+      items: { type: "array", items: { type: "string" } },
+    },
+  },
+} as const;
+
+/** `duplicateGroups` from a merge call's structured output; [] when absent or malformed. */
+export function parseDuplicateGroups(structuredOutput: unknown): string[][] {
+  const groups = (structuredOutput as { duplicateGroups?: unknown } | null)?.duplicateGroups;
+  if (!Array.isArray(groups)) return [];
+  return groups
+    .filter((g): g is unknown[] => Array.isArray(g))
+    .map((g) => g.filter((id): id is string => typeof id === "string"))
+    .filter((g) => g.length >= 2);
+}
+
 export function parseReviewReport(input: unknown): ReviewReport {
   return reviewReportSchema.parse(input);
 }

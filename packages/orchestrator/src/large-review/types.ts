@@ -42,7 +42,7 @@ export interface Cluster {
 }
 
 
-/** Thrown by a cluster reviewer when the Claude call timed out; never retried. */
+/** Thrown by a cluster reviewer when the Claude call timed out; retried once (split in halves) when the deadline allows. */
 export class ClusterTimeoutError extends Error {
   constructor(message = "Cluster review timed out") {
     super(message);

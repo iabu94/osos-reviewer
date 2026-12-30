@@ -65,6 +65,28 @@ export const FRONTEND_REVIEW_CHECKLIST_LINES: readonly string[] = [
   "  against the type the backend parses it into (for example DateOnly, which rejects timestamps). Check column metadata (dataType) and the shared filter builder.",
   "- Cross-repo contracts: when a companion backend worktree is available, compare more than routes and DTO shapes: query/filter value formats, date serialization,",
   "  validation rules (allowed characters, required fields), status/link rules enforced on save, and numbering/document-type headers.",
+  "- Server-side paging: print/export/'select all' built from a server-paged list covers only the current page; row numbers must continue across pages",
+  "  (offset + index), not restart; check the page index after edit/delete/reload and search, and that selections survive page changes and search.",
+  "",
+];
+
+/**
+ * Backend review checklist, shared by the single-pass, cluster, and merge prompts when a
+ * backend repo is involved. General guidance, not tied to any one PR.
+ */
+export const BACKEND_REVIEW_CHECKLIST_LINES: readonly string[] = [
+  "Backend checklist — when the PR changes backend code, also check:",
+  "- A new kind of row stored in an existing table (new type/status/category value): find the other readers of that table (queries, reports, totals,",
+  "  uniqueness checks, list endpoints) and check they do not now pick up, count, or reject the new rows.",
+  "- Check-then-insert duplicate guards (exists check, then insert) without a unique index or constraint allow duplicates under concurrent requests.",
+  "- A new or tightened validation: check which states it now applies to (drafts, other statuses, update/import paths) that were exempt before.",
+  "",
+];
+
+/** Shared by the single-pass and cluster prompts: one finding per root cause. */
+export const ONE_FINDING_PER_ROOT_CAUSE_LINES: readonly string[] = [
+  "Report each root cause once: when one defect shows up in several files or layers (for example a model, its service, and a validator),",
+  "write one finding at the location where it should be fixed and name the other locations in its evidence.",
   "",
 ];
 
@@ -110,6 +132,17 @@ export function frontendChecklistLines(
   frontendRepoIds: readonly string[],
 ): string[] {
   return frontendChecklistApplies(metadata, frontendRepoIds) ? [...FRONTEND_REVIEW_CHECKLIST_LINES, ""] : [];
+}
+
+/** Backend checklist lines when the primary repo or a companion is a backend repo, otherwise nothing. */
+export function backendChecklistLines(
+  metadata: Pick<ReviewMetadata, "primaryRepoId" | "companions">,
+  backendRepoIds: readonly string[],
+): string[] {
+  const applies =
+    backendRepoIds.includes(metadata.primaryRepoId) ||
+    metadata.companions.some((c) => backendRepoIds.includes(c.repoId));
+  return applies ? [...BACKEND_REVIEW_CHECKLIST_LINES] : [];
 }
 
 /**
@@ -184,6 +217,8 @@ export function buildReviewPrompt(input: {
     ...HIGH_SEVERITY_VERIFICATION_LINES,
     "",
     ...frontendChecklistLines(input.metadata, input.frontendRepoIds),
+    ...backendChecklistLines(input.metadata, input.backendRepoIds),
+    ...ONE_FINDING_PER_ROOT_CAUSE_LINES,
     ...WORKTREE_SEARCH_LINES,
     "The host enforces JSON Schema via Claude structured output. Required report fields: summary (string) and findings (array).",
     "",

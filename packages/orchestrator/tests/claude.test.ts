@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runClaudeReview } from "../src/claude.js";
+import { MERGE_OUTPUT_JSON_SCHEMA } from "../src/review-schema.js";
 
 const successNoFindings = fileURLToPath(
   new URL("../fixtures/claude/success-no-findings.json", import.meta.url),
@@ -58,6 +59,19 @@ describe("runClaudeReview", () => {
     expect(argv).toContain("--disallowedTools");
     expect(argv).not.toContain("UNIQUE_PROMPT");
     expect(argv).toContain("--add-dir");
+  });
+
+  it("passes a custom jsonSchema (merge call) instead of the review schema", async () => {
+    await runClaudeReview({
+      prompt: "merge",
+      claudeCliPath: okCli,
+      mcpServerCommand: "echo",
+      mcpServerArgs: ["mcp"],
+      timeoutMs: 5_000,
+      jsonSchema: MERGE_OUTPUT_JSON_SCHEMA,
+    });
+    const argv = await readFile(argvFile, "utf8");
+    expect(argv).toContain("duplicateGroups");
   });
 
   it("sets timedOut when CLI exceeds timeout", async () => {

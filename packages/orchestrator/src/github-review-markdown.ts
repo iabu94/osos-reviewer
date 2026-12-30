@@ -2,6 +2,7 @@ import {
   FINDING_SEVERITY_ORDER,
   NO_FINDINGS_SUMMARY,
   type FindingSeverity,
+  type RepoConfig,
   type ReviewFinding,
   type ReviewResult,
 } from "@osos-reviewer/shared";
@@ -19,6 +20,8 @@ export type GithubReviewBuildOptions = {
    * Every finding, minor ones included, is a candidate for an inline comment.
    */
   minActionableSeverity?: FindingSeverity;
+  /** Configured repos (REPOS_JSON), so findings tagged with a repo id or role resolve to their GitHub repo. */
+  repos?: readonly ConfiguredRepoRef[];
 };
 
 function severityRank(severity: string): number {
@@ -112,6 +115,8 @@ export type GithubReviewPlan = {
   marker: string;
   /** One short line with counts by severity, e.g. "7 comments: 1 medium, 4 low, 2 info." */
   countsLine: string;
+  /** One short line saying how many PR files were not reviewed; absent when all were. */
+  unreviewedLine?: string;
   inline: Array<{ finding: ReviewFinding; comment: GithubInlineComment }>;
   unplaced: UnplacedFinding[];
 };
@@ -120,18 +125,53 @@ function normalizePath(filePath: string): string {
   return filePath.replace(/^\.\//, "");
 }
 
-function repoMatches(
+/** Configured repo (REPOS_JSON entry) used to resolve repo ids and roles in findings. */
+export type ConfiguredRepoRef = Pick<RepoConfig, "id" | "role" | "githubRepo">;
+
+/**
+ * True when a finding's `repo` names the PR's own repository: empty, `owner/repo`, the
+ * repo name, or a configured repo id / role (e.g. `be`, `frontend`) or githubRepo that
+ * resolves to this repository. Comparison is case-insensitive. Anything else is cross-repo.
+ */
+export function repoMatches(
   findingRepo: string | undefined,
   owner: string,
   repo: string,
+  repos: readonly ConfiguredRepoRef[] = [],
 ): boolean {
-  if (!findingRepo) {
+  const value = findingRepo?.trim().toLowerCase();
+  if (!value) {
     return true;
   }
-  return (
-    findingRepo === `${owner}/${repo}` ||
-    findingRepo === repo
-  );
+  const full = `${owner}/${repo}`.toLowerCase();
+  if (value === full || value === repo.toLowerCase()) {
+    return true;
+  }
+  return repos.some((r) => {
+    const gh = r.githubRepo?.toLowerCase();
+    if (gh !== full) {
+      return false;
+    }
+    return (
+      r.id.toLowerCase() === value ||
+      r.role.toLowerCase() === value
+    );
+  });
+}
+
+/** Number of PR files a completed review did not review (clusters failed or out of time). */
+export function unreviewedFileCount(result: ReviewResult): number {
+  const n = result.metadata?.largeReview?.unreviewedFiles ?? 0;
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/** One short body line about unreviewed files, or null when every file was reviewed. */
+export function unreviewedFilesLine(result: ReviewResult): string | null {
+  const n = unreviewedFileCount(result);
+  if (n === 0) {
+    return null;
+  }
+  return `${n} ${n === 1 ? "file was" : "files were"} not reviewed (review timed out or failed for part of the PR).`;
 }
 
 /**
@@ -171,8 +211,9 @@ type Placement =
 function locateFinding(
   finding: ReviewFinding,
   pull: Pick<GithubPullDetails, "owner" | "repo" | "filePaths" | "filePatches">,
+  repos: readonly ConfiguredRepoRef[] = [],
 ): Placement {
-  if (!repoMatches(finding.repo, pull.owner, pull.repo)) {
+  if (!repoMatches(finding.repo, pull.owner, pull.repo, repos)) {
     return { ok: false, reason: "cross-repo" };
   }
   if (!finding.filePath) {
@@ -293,13 +334,16 @@ export function unplacedBullet({ finding, reason }: UnplacedFinding): string {
   return `- **[${finding.severity.toUpperCase()}]** ${oneLine(finding.title)} (${repoPrefix}${loc}) — ${reason}`;
 }
 
-/** Render the minimal review body: marker, counts line, and unplaced findings. */
+/** Render the minimal review body: marker, counts line, unreviewed-files line, and unplaced findings. */
 export function renderReviewBody(
-  plan: Pick<GithubReviewPlan, "marker" | "countsLine">,
+  plan: Pick<GithubReviewPlan, "marker" | "countsLine" | "unreviewedLine">,
   unplaced: readonly UnplacedFinding[],
 ): string {
   // The hidden marker stays first and unchanged so retry dedup still works.
   const parts = [plan.marker, "", withOrPrefix(plan.countsLine)];
+  if (plan.unreviewedLine) {
+    parts.push(plan.unreviewedLine);
+  }
   if (unplaced.length > 0) {
     parts.push(
       "",
@@ -329,12 +373,13 @@ export function planGithubReview(
     GithubPullDetails,
     "owner" | "repo" | "headSha" | "filePaths" | "filePatches"
   >,
+  options: Pick<GithubReviewBuildOptions, "repos"> = {},
 ): GithubReviewPlan {
   const findings = result.report?.findings ?? [];
   const inline: GithubReviewPlan["inline"] = [];
   const unplaced: UnplacedFinding[] = [];
   for (const finding of sortBySeverityDesc(findings)) {
-    const placement = locateFinding(finding, pull);
+    const placement = locateFinding(finding, pull, options.repos);
     if (!placement.ok) {
       unplaced.push({ finding, reason: placement.reason });
       continue;
@@ -351,10 +396,12 @@ export function planGithubReview(
       comment: toInlineComment(finding, placement.multiLine),
     });
   }
+  const unreviewedLine = unreviewedFilesLine(result);
   return {
     commitId: pull.headSha,
     marker: reviewIdMarker(result.reviewId),
     countsLine: severityCountsLine(findings),
+    ...(unreviewedLine ? { unreviewedLine } : {}),
     inline,
     unplaced,
   };
@@ -379,7 +426,7 @@ export function buildGithubReviewPayload(
     GithubPullDetails,
     "owner" | "repo" | "headSha" | "filePaths" | "filePatches"
   >,
-  _options: GithubReviewBuildOptions = {},
+  options: GithubReviewBuildOptions = {},
 ): GithubReviewPayload {
   const marker = reviewIdMarker(result.reviewId);
 
@@ -401,6 +448,20 @@ export function buildGithubReviewPayload(
   }
 
   const allFindings = result.report?.findings ?? [];
+  const unreviewedLine = unreviewedFilesLine(result);
+  if (allFindings.length === 0 && unreviewedLine) {
+    // No findings, but part of the PR was not reviewed: say so instead of a clean result.
+    return {
+      commit_id: pull.headSha,
+      event: "COMMENT",
+      body: [
+        marker,
+        "",
+        withOrPrefix(`No findings in the reviewed files. ${unreviewedLine}`),
+      ].join("\n"),
+      comments: [],
+    };
+  }
   if (allFindings.length === 0) {
     return {
       commit_id: pull.headSha,
@@ -415,5 +476,5 @@ export function buildGithubReviewPayload(
     };
   }
 
-  return payloadFromPlan(planGithubReview(result, pull));
+  return payloadFromPlan(planGithubReview(result, pull, options));
 }

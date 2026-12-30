@@ -277,6 +277,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
     githubReviewMinActionableSeverity: minActionableSeverity(env),
     stackedPrScoping: env.STACKED_PR_SCOPING !== "false",
     skipBranchSyncPrs: env.SKIP_BRANCH_SYNC_PRS !== "false",
+    skipBrainDocsPrs: env.SKIP_BRAIN_DOCS_PRS !== "false",
     jiraContext: jiraContextConfig(env),
     toolboxContext: toolboxContextConfig(env, repos),
     maxConcurrentReviews,
