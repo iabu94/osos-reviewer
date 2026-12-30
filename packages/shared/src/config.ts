@@ -1,3 +1,4 @@
+import { dirname, join, resolve } from "node:path";
 import { z } from "zod";
 import { ConfigError } from "./errors.js";
 import {
@@ -6,6 +7,7 @@ import {
   type FindingSeverity,
   type JiraContextConfig,
   type RepoConfig,
+  type ToolboxContextConfig,
 } from "./types.js";
 
 const DEFAULT_TICKET_PATTERN = "[A-Z]+-\\d+";
@@ -79,6 +81,41 @@ function jiraContextConfig(env: NodeJS.ProcessEnv): JiraContextConfig {
     maxChars: intOr("JIRA_MAX_CHARS", DEFAULT_JIRA_MAX_CHARS),
     maxTickets: DEFAULT_JIRA_MAX_TICKETS,
     ...(projectKeys && projectKeys.length > 0 ? { projectKeys } : {}),
+  };
+}
+
+const DEFAULT_TOOLBOX_GITHUB_REPO = "pbsgears/ososerp-toolbox";
+
+/**
+ * Read-only ososerp-toolbox reference context. Enabled by default; disabled with
+ * TOOLBOX_CONTEXT_ENABLED=false. TOOLBOX_LOCAL_PATH defaults to
+ * <parent of the first configured repo>/ososerp-toolbox. Never throws.
+ */
+function toolboxContextConfig(
+  env: NodeJS.ProcessEnv,
+  repos: RepoConfig[],
+): ToolboxContextConfig {
+  const flag = env.TOOLBOX_CONTEXT_ENABLED?.trim().toLowerCase();
+  const enabled = !(flag === "false" || flag === "0");
+  const explicit = env.TOOLBOX_LOCAL_PATH?.trim();
+  const firstRepo = repos[0]?.localPath;
+  const localPath =
+    explicit ||
+    (firstRepo ? join(dirname(resolve(firstRepo)), "ososerp-toolbox") : "ososerp-toolbox");
+  const intOr = (key: string, fallback: number): number => {
+    const raw = env[key]?.trim();
+    if (!raw) return fallback;
+    const value = Number(raw);
+    return Number.isInteger(value) && value > 0 ? value : fallback;
+  };
+  const fallbackBranch = env.TOOLBOX_FALLBACK_BRANCH?.trim();
+  return {
+    enabled,
+    localPath,
+    githubRepo: env.TOOLBOX_GITHUB_REPO?.trim() || DEFAULT_TOOLBOX_GITHUB_REPO,
+    ...(fallbackBranch ? { fallbackBranch } : {}),
+    maxOpenPrs: intOr("TOOLBOX_MAX_OPEN_PRS", 3),
+    fetchTimeoutMs: intOr("TOOLBOX_FETCH_TIMEOUT_MS", 60_000),
   };
 }
 
@@ -241,6 +278,7 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
     stackedPrScoping: env.STACKED_PR_SCOPING !== "false",
     skipBranchSyncPrs: env.SKIP_BRANCH_SYNC_PRS !== "false",
     jiraContext: jiraContextConfig(env),
+    toolboxContext: toolboxContextConfig(env, repos),
     maxConcurrentReviews,
     reviewRetryMax,
     largeReview: {

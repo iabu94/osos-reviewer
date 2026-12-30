@@ -130,6 +130,12 @@ curl -s http://localhost:11434/v1/embeddings \
 | `JIRA_TIMEOUT_MS` | `8000` — per-issue Jira request timeout |
 | `JIRA_MAX_CHARS` | `8000` — maximum size of the Jira context block injected into review prompts |
 | `JIRA_PROJECT_KEYS` | optional — comma-separated allowlist of Jira project keys (e.g. `FSC,CM,OOTB,TM,OBPP`); when unset, all non-denied prefixes are allowed |
+| `TOOLBOX_CONTEXT_ENABLED` | `true` — set `false` to review without the ososerp-toolbox reference context |
+| `TOOLBOX_LOCAL_PATH` | `<parent of the first REPOS_JSON repo>/ososerp-toolbox` — local clone of the toolbox repository |
+| `TOOLBOX_GITHUB_REPO` | `pbsgears/ososerp-toolbox` — repository queried for open toolbox PRs |
+| `TOOLBOX_FALLBACK_BRANCH` | unset — toolbox branch used when no version can be derived from the PR branches (otherwise the newest `release/X.Y`) |
+| `TOOLBOX_MAX_OPEN_PRS` | `3` — maximum related open toolbox PRs checked out per review |
+| `TOOLBOX_FETCH_TIMEOUT_MS` | `60000` — timeout for toolbox git fetch operations |
 
 ## Test & smoke
 
@@ -356,3 +362,15 @@ When `JIRA_BASE_URL`, `JIRA_EMAIL` and `JIRA_API_TOKEN` are set (and `JIRA_CONTE
 Each key is fetched from Jira Cloud REST API v3 (`GET /rest/api/3/issue/<key>?fields=summary,description,issuetype,status,comment`) with Basic auth. The description and the latest comments (up to 5 per issue) are converted from Atlassian Document Format to plain text and added to the single-pass, cluster, and merge review prompts as a bounded "Jira story context" block (`JIRA_MAX_CHARS`). The prompt tells the reviewer to treat behavior explicitly requested by the story or decided in BA/team comments as an intentional product decision, while still flagging genuine bugs, security issues, and mismatches with those requirements. Jira text is treated as untrusted data.
 
 This is fail open: if Jira is not configured, or a request fails (401/403/404/5xx, network error, timeout), a warning is logged without credentials and the review continues without that Jira context.
+
+## Toolbox reference context
+
+System translations, document types, menus and other seed data are maintained in `pbsgears/ososerp-toolbox`. The copy under the backend repo (`src/Toolbox`) can lag behind it, and toolbox PRs are often still open when the app PR is reviewed. When toolbox context is enabled and a local clone exists, each review:
+
+1. Fetches the toolbox clone and checks out the toolbox branch that matches the PR's version into `<WORKTREE_ROOT>/<reviewId>/toolbox`. The version is read from the PR target branch, then the head branch, companion branches, and the configured `defaultBaseBranch` values: `version/0.14.0`, `feature/pmo-dms/version/0.14.0` and `fsc/v14/sprint-17` all map to `release/0.14`. If no version matches an existing `release/X.Y` branch, `TOOLBOX_FALLBACK_BRANCH` is used when set, otherwise the newest `release/X.Y` branch.
+2. Lists open toolbox PRs (`GITHUB_TOKEN`) and checks out the head of each open PR whose title or head branch carries the same Jira key (from the PR title, head branch or description), or whose head branch equals the PR head or a companion branch, up to `TOOLBOX_MAX_OPEN_PRS`, into `<WORKTREE_ROOT>/<reviewId>/toolbox-pr-<number>`.
+3. Adds those directories with `--add-dir` and appends a "TOOLBOX REFERENCE" section to every Claude call (single-pass, cluster and merge). It names the exact paths to search and tells the reviewer to check them before reporting a translation key, document type, menu or other seed data as missing, and to treat content in an open toolbox PR as present but pending.
+
+Toolbox checkouts are removed with the other review worktrees. This is fail open: if the clone is missing or the checkout fails, the review continues and the prompt says the toolbox reference is unavailable and that missing translation keys or seed data must not be reported. If the fetch fails (the local clone may be stale) or open toolbox PRs cannot be listed or checked out, the prompt says the reference may be incomplete and not to report such items as missing solely because they are absent. Toolbox PRs themselves are not reviewed.
+
+One-time setup: clone the toolbox repository next to the app clones, for example `git clone https://github.com/pbsgears/ososerp-toolbox.git /workspace/osos-repos/ososerp-toolbox` (use the same credentials as the other clones).
