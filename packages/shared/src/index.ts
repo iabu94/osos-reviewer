@@ -38,4 +38,5 @@ export type {
   ReviewResult,
   SymbolType,
   TeamsConversationRef,
+  ToolboxContextConfig,
 } from "./types.js";

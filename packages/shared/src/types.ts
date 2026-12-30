@@ -78,6 +78,21 @@ export interface JiraContextConfig {
   projectKeys?: string[];
 }
 
+export interface ToolboxContextConfig {
+  /** True when toolbox reference context is prepared for reviews. */
+  enabled: boolean;
+  /** Local clone of the toolbox repository. */
+  localPath: string;
+  /** GitHub repository (owner/repo) used to list open toolbox PRs. */
+  githubRepo: string;
+  /** Toolbox branch used when no version can be derived from the PR branches. */
+  fallbackBranch?: string;
+  /** Maximum related open toolbox PRs checked out per review. */
+  maxOpenPrs: number;
+  /** Timeout for toolbox git fetch operations in ms. */
+  fetchTimeoutMs: number;
+}
+
 export interface AppConfig {
   databaseUrl: string;
   worktreeRoot: string;
@@ -110,6 +125,8 @@ export interface AppConfig {
   stackedPrScoping: boolean;
   /** Skip branch-sync / promotion chore PRs in GitHub webhooks (default true). */
   skipBranchSyncPrs: boolean;
+  /** Read-only ososerp-toolbox reference context for reviews. Absent means disabled. */
+  toolboxContext?: ToolboxContextConfig;
   /** Optional Jira story context for reviews. Absent means not configured. */
   jiraContext?: JiraContextConfig;
   maxConcurrentReviews: number;

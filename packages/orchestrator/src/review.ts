@@ -32,6 +32,14 @@ import { parseClaudeReviewOutput } from "./parse-claude.js";
 import { buildReviewPrompt } from "./prompt.js";
 import { filterFindingsToScope, parseScopedRanges } from "./stacked-scope.js";
 import { loadJiraContextForPr } from "./jira-context.js";
+import {
+  appendToolboxSection,
+  cleanupToolboxContext,
+  prepareToolboxContext,
+  toolboxAddDirs,
+  type ToolboxContext,
+  type ToolboxPull,
+} from "./toolbox-context.js";
 import { formatCoverage } from "./large-review/coverage.js";
 import {
   noReviewableReport,
@@ -81,6 +89,8 @@ export type ReviewDeps = {
   logger?: ReviewLogger;
   /** fetch implementation for optional Jira story context lookups (tests). */
   jiraFetch?: typeof fetch;
+  /** Lists open PRs of the toolbox repo, for toolbox reference context (tests). */
+  listToolboxPulls?: (githubRepo: string) => Promise<ToolboxPull[]>;
 };
 
 export function parsePrUrl(prUrl: string): {
@@ -212,6 +222,7 @@ export async function runReview(
 ): Promise<ReviewResult> {
   const worktrees: string[] = [];
   const created: Array<{ repoPath: string; worktreePath: string }> = [];
+  const toolboxCreated: Array<{ repoPath: string; worktreePath: string }> = [];
   let claimedReviewDir: string | null = null;
   let pool: ReturnType<typeof createPool> | null = null;
   const log = (msg: string): void => {
@@ -245,6 +256,7 @@ export async function runReview(
         // best-effort
       }
     }
+    await cleanupToolboxContext(toolboxCreated);
     if (claimedReviewDir) {
       try {
         await rm(claimedReviewDir, { recursive: true, force: true });
@@ -619,14 +631,42 @@ export async function runReview(
       }
     }
 
-    const runClaude = deps.runClaude ?? runClaudeReview;
+    // Optional read-only ososerp-toolbox reference (fail open: unavailable context).
+    let toolbox: ToolboxContext = { status: "disabled" };
+    if (deps.config.toolboxContext?.enabled) {
+      log("review stage: prepare toolbox context");
+      toolbox = await prepareToolboxContext(
+        {
+          config: deps.config.toolboxContext,
+          worktreeRoot: deps.config.worktreeRoot,
+          reviewId: request.reviewId,
+          ticketPattern: deps.config.ticketPattern,
+          pr: {
+            title: branches.title,
+            headRef: branches.headRef,
+            targetBranch: branches.targetBranch,
+            body: branches.body,
+          },
+          companions: companions.map((c) => ({ branch: c.branch })),
+          repos: deps.config.repos,
+          githubToken: deps.config.githubToken,
+          ...(deps.listToolboxPulls ? { listOpenPulls: deps.listToolboxPulls } : {}),
+          logger: deps.logger,
+        },
+        toolboxCreated,
+      );
+    }
+
+    const baseRunClaude = deps.runClaude ?? runClaudeReview;
+    const runClaude: typeof runClaudeReview = (opts) =>
+      baseRunClaude({ ...opts, prompt: appendToolboxSection(opts.prompt, toolbox) });
     const claudeOpts = {
       claudeCliPath: deps.claudeCliPath,
       mcpServerCommand: deps.mcpServerCommand,
       mcpServerArgs: deps.mcpServerArgs,
       timeoutMs: deps.config.reviewTimeoutMs,
       cwd: primaryWt.worktreePath,
-      addDirs: companions.map((c) => c.worktreePath),
+      addDirs: [...companions.map((c) => c.worktreePath), ...toolboxAddDirs(toolbox)],
     };
 
     // Clustered review needs the PR index (pool); without it, use the single call.
