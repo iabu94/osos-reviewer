@@ -49,7 +49,7 @@ import {
   triageDiff,
 } from "./large-review/index.js";
 
-const REVIEW_ID_RE = /^[A-Za-z0-9_-]+$/;
+export const REVIEW_ID_RE = /^[A-Za-z0-9_-]+$/;
 
 export type PrBranches = {
   primaryBranch: string;
@@ -119,7 +119,7 @@ export function parsePrUrl(prUrl: string): {
   };
 }
 
-function findPrimaryRepo(config: AppConfig, owner: string, repo: string) {
+export function findPrimaryRepo(config: AppConfig, owner: string, repo: string) {
   const githubRepo = `${owner}/${repo}`;
   const found = config.repos.find(
     (r) => r.githubRepo === githubRepo || r.id === repo,
@@ -140,6 +140,63 @@ function findCompanionRepos(config: AppConfig, primaryId: string): RepoConfig[] 
     throw new UnknownRepositoryError("No companion repository configured");
   }
   return candidates;
+}
+
+/** The companion repos and branches to check out next to a PR. */
+export async function selectPrCompanions(opts: {
+  deps: ReviewDeps;
+  primary: RepoConfig;
+  prNumber: number;
+  branches: PrBranches;
+  ticketIds: string[];
+}): Promise<ReturnType<typeof selectCompanions<RepoConfig>>> {
+  const { deps, primary, prNumber, branches, ticketIds } = opts;
+  deps.logger?.info("review stage: resolve companion branch", undefined, { base: false });
+  const candidates: Array<{
+    repo: RepoConfig;
+    branches: string[];
+    pulls?: CompanionPull[];
+    defaultBaseBranch: string;
+    excludePullNumber?: number;
+  }> = [];
+  for (const repo of findCompanionRepos(deps.config, primary.id)) {
+    // Fetch first so a ticket branch pushed since the last review is seen.
+    await fetchOrigin(repo.localPath);
+    let pulls: CompanionPull[] | undefined;
+    if (ticketIds.length > 0 && repo.githubRepo && deps.listCompanionPulls) {
+      try {
+        pulls = await deps.listCompanionPulls(repo.githubRepo);
+      } catch (err) {
+        deps.logger?.warn(
+          "companion PR lookup failed; falling back to git branch resolution",
+          {
+            repoId: repo.id,
+            err: err instanceof Error ? err.message : String(err),
+          },
+        );
+      }
+    }
+    candidates.push({
+      repo,
+      branches: await deps.listRemoteBranches(repo.localPath),
+      pulls,
+      defaultBaseBranch: repo.defaultBaseBranch,
+      excludePullNumber:
+        repo.id === primary.id || repo.githubRepo === primary.githubRepo
+          ? prNumber
+          : undefined,
+    });
+  }
+  return selectCompanions({
+    candidates,
+    ticketIds,
+    ticketPattern: deps.config.ticketPattern,
+    primaryHeadRef: branches.headRef,
+    primaryTitle: branches.title,
+    primaryAuthor: branches.author,
+    primaryBaseRef: branches.targetBranch,
+    fallbackBranch: deps.config.companionFallbackBranch,
+  });
 }
 
 async function defaultDbHealth(databaseUrl: string) {
@@ -423,7 +480,8 @@ async function runReviewAttempt(
     log("review stage: resolve PR branches");
     const parsed = parsePrUrl(request.prUrl);
     const primary = findPrimaryRepo(deps.config, parsed.owner, parsed.repo);
-    const companionRepos = findCompanionRepos(deps.config, primary.id);
+    // Fail before the GitHub lookup when no companion repo is configured.
+    findCompanionRepos(deps.config, primary.id);
     const branches = await deps.getPrBranches(request.prUrl);
 
     // Title first, then head branch. No ticket is not fatal: companions then
@@ -441,51 +499,12 @@ async function runReviewAttempt(
       );
     }
 
-    log("review stage: resolve companion branch");
-    const candidates: Array<{
-      repo: RepoConfig;
-      branches: string[];
-      pulls?: CompanionPull[];
-      defaultBaseBranch: string;
-      excludePullNumber?: number;
-    }> = [];
-    for (const repo of companionRepos) {
-      // Fetch first so a ticket branch pushed since the last review is seen.
-      await fetchOrigin(repo.localPath);
-      let pulls: CompanionPull[] | undefined;
-      if (ticketIds.length > 0 && repo.githubRepo && deps.listCompanionPulls) {
-        try {
-          pulls = await deps.listCompanionPulls(repo.githubRepo);
-        } catch (err) {
-          deps.logger?.warn(
-            "companion PR lookup failed; falling back to git branch resolution",
-            {
-              repoId: repo.id,
-              err: err instanceof Error ? err.message : String(err),
-            },
-          );
-        }
-      }
-      candidates.push({
-        repo,
-        branches: await deps.listRemoteBranches(repo.localPath),
-        pulls,
-        defaultBaseBranch: repo.defaultBaseBranch,
-        excludePullNumber:
-          repo.id === primary.id || repo.githubRepo === primary.githubRepo
-            ? parsed.number
-            : undefined,
-      });
-    }
-    const selected = selectCompanions({
-      candidates,
+    const selected = await selectPrCompanions({
+      deps,
+      primary,
+      prNumber: parsed.number,
+      branches,
       ticketIds,
-      ticketPattern: deps.config.ticketPattern,
-      primaryHeadRef: branches.headRef,
-      primaryTitle: branches.title,
-      primaryAuthor: branches.author,
-      primaryBaseRef: branches.targetBranch,
-      fallbackBranch: deps.config.companionFallbackBranch,
     });
 
     log("review stage: create primary worktree");

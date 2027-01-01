@@ -24,6 +24,21 @@ const baseEnv = {
 } as const;
 
 describe("loadConfig", () => {
+  it("defaults the addressed re-review model to sonnet", () => {
+    expect(loadConfig({ ...baseEnv }).addressedReviewModel).toBe("sonnet");
+    expect(
+      loadConfig({ ...baseEnv, ADDRESSED_REVIEW_MODEL: "  " })
+        .addressedReviewModel,
+    ).toBe("sonnet");
+  });
+
+  it("reads ADDRESSED_REVIEW_MODEL", () => {
+    expect(
+      loadConfig({ ...baseEnv, ADDRESSED_REVIEW_MODEL: "claude-sonnet-5-6" })
+        .addressedReviewModel,
+    ).toBe("claude-sonnet-5-6");
+  });
+
   it("parses REPOS_JSON and default ticket pattern", () => {
     const cfg = loadConfig({
       DATABASE_URL: "postgres://review:review@localhost:5432/review",

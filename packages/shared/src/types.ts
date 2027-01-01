@@ -97,6 +97,8 @@ export interface AppConfig {
   databaseUrl: string;
   worktreeRoot: string;
   claudeCliPath: string;
+  /** Model for the comment re-review on `agent-review:addressed`. */
+  addressedReviewModel?: string;
   knowledgeBasePath: string;
   embedding: EmbeddingConfig;
   ticketPattern: RegExp;

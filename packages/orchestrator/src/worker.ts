@@ -10,6 +10,7 @@ type ReviewDbPool = ReturnType<typeof createPool>;
 import { buildReviewAdaptiveCard } from "@osos-reviewer/teams";
 import type { AppConfig, ReviewResult, TeamsConversationRef } from "@osos-reviewer/shared";
 import type { TeamsMessenger } from "@osos-reviewer/teams";
+import type { AddressedReviewJob } from "./addressed/job.js";
 import { fetchGithubPullDetails } from "./github-pr.js";
 import type {
   GithubReviewPoster,
@@ -51,7 +52,7 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function backoffMs(attempt: number): number {
+export function backoffMs(attempt: number): number {
   return Math.min(1000 * 2 ** attempt, 5000);
 }
 
@@ -90,12 +91,17 @@ export type ReviewWorkerDeps = {
   runReview: typeof runReview;
   buildReviewDeps: (prUrl: string) => Promise<ReviewDeps>;
   githubReviewPoster?: GithubReviewPoster | null;
+  /** Runs `addressed` jobs; they are rejected without it. */
+  addressedJob?: AddressedReviewJob;
   logger?: ReviewLogger;
   maxConcurrent?: number;
   retryMax?: number;
 };
 
 export type ReviewTriggerSource = "teams" | "github";
+
+/** "addressed" only checks that the comments on a PR were addressed. */
+export type ReviewKind = "full" | "addressed";
 
 export type EnqueueInput = {
   prUrl: string;
@@ -105,6 +111,8 @@ export type EnqueueInput = {
   reviewId?: string;
   /** Defaults to "teams" when a conversation ref is given, otherwise "github". */
   source?: ReviewTriggerSource;
+  /** Defaults to "full". */
+  kind?: ReviewKind;
 };
 
 export type ReviewWorker = {
@@ -120,6 +128,8 @@ export function createReviewWorker(deps: ReviewWorkerDeps): ReviewWorker {
   const logger = deps.logger ?? createLogger();
   const semaphore = new Semaphore(maxConcurrent);
   const inFlight = new Set<Promise<void>>();
+  /** Newest addressed reviewId per lower-cased PR URL, while that job is in flight. */
+  const newestAddressed = new Map<string, string>();
 
   const terminalizeUnexpectedError = async (
     reviewId: string,
@@ -143,124 +153,153 @@ export function createReviewWorker(deps: ReviewWorkerDeps): ReviewWorker {
     }
   };
 
+  /** Runs the full review with its retries, posting to GitHub and Teams. */
+  const runFullReview = async (
+    reviewId: string,
+    prUrl: string,
+    teamsConversationRef: TeamsConversationRef | null,
+    source: ReviewTriggerSource,
+  ): Promise<ReviewResult> => {
+    const replyToTeams = source !== "github" && teamsConversationRef != null;
+    let last: ReviewResult | undefined;
+    let githubDelivered = false;
+    let githubPost: GithubReviewPostResult | undefined;
+    for (let attempt = 0; attempt <= retryMax; attempt++) {
+      await markReviewRunning(deps.pool, reviewId);
+      last = await deps.runReview(
+        { prUrl, reviewId, teamsConversationRef: teamsConversationRef ?? undefined },
+        await deps.buildReviewDeps(prUrl),
+      );
+
+      const retryableReviewFailure =
+        last.status === "failed" && isRetryable(last) && attempt < retryMax;
+      const shouldPostGithub =
+        deps.config.githubReviewDelivery &&
+        deps.githubReviewPoster &&
+        !githubDelivered &&
+        !retryableReviewFailure;
+
+      if (shouldPostGithub) {
+        try {
+          logger.info("github review sending", {
+            reviewId,
+            status: last.status,
+          });
+          githubPost = await deps.githubReviewPoster!.postReview({
+            prUrl,
+            result: last,
+          });
+          githubDelivered = true;
+          logger.info("github review sent", { reviewId });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          logger.error("github review failed", { reviewId, err: message });
+          last = {
+            ...last,
+            status: "failed",
+            error: { code: "github_delivery_failed", message },
+          };
+        }
+      }
+
+      if (
+        replyToTeams &&
+        (last.status !== "failed" || last.error?.code !== "github_delivery_failed")
+      ) {
+        try {
+          if (!githubPost && deps.config.githubToken) {
+            try {
+              const details = await fetchGithubPullDetails(prUrl, {
+                token: deps.config.githubToken,
+              });
+              githubPost = {
+                status: "skipped",
+                title: details.title,
+                headSha: details.headSha,
+              };
+            } catch (err) {
+              const message =
+                err instanceof Error ? err.message : String(err);
+              logger.warn("teams card metadata fetch failed", {
+                reviewId,
+                err: message,
+              });
+            }
+          }
+          logger.info("teams reply sending", {
+            reviewId,
+            status: last.status,
+          });
+          await deps.messenger.reply(
+            teamsConversationRef!,
+            buildReviewAdaptiveCard(last, {
+              prUrl,
+              prTitle: githubPost?.title || undefined,
+              headSha:
+                githubPost?.headSha ?? last.metadata?.primaryHeadSha,
+              openUrl: githubPost?.htmlUrl ?? prUrl,
+            }),
+          );
+          logger.info("teams reply sent", { reviewId });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          logger.error("teams reply failed", { reviewId, err: message });
+          last = {
+            ...last,
+            status: "failed",
+            error: { code: "teams_delivery_failed", message },
+          };
+        }
+      }
+
+      if (last.status === "completed") {
+        break;
+      }
+      if (!isRetryable(last)) {
+        break;
+      }
+      if (attempt < retryMax) {
+        await sleep(backoffMs(attempt));
+      }
+    }
+    return last!;
+  };
+
   const runJob = async (
     reviewId: string,
     prUrl: string,
     teamsConversationRef: TeamsConversationRef | null,
     source: ReviewTriggerSource,
+    addressedJob: AddressedReviewJob | undefined,
   ) => {
-    const replyToTeams = source !== "github" && teamsConversationRef != null;
+    // Before waiting for a slot, so stale labels do not stay on the PR while queued.
+    await addressedJob?.clearLabels(prUrl);
     await semaphore.acquire();
-    logger.info("review started", { reviewId, prUrl, source });
+    const kind: ReviewKind = addressedJob ? "addressed" : "full";
+    logger.info("review started", { reviewId, prUrl, source, kind });
     try {
-      let last: ReviewResult | undefined;
-      let githubDelivered = false;
-      let githubPost: GithubReviewPostResult | undefined;
-      for (let attempt = 0; attempt <= retryMax; attempt++) {
-        await markReviewRunning(deps.pool, reviewId);
-        last = await deps.runReview(
-          { prUrl, reviewId, teamsConversationRef: teamsConversationRef ?? undefined },
-          await deps.buildReviewDeps(prUrl),
-        );
-
-        const retryableReviewFailure =
-          last.status === "failed" && isRetryable(last) && attempt < retryMax;
-        const shouldPostGithub =
-          deps.config.githubReviewDelivery &&
-          deps.githubReviewPoster &&
-          !githubDelivered &&
-          !retryableReviewFailure;
-
-        if (shouldPostGithub) {
-          try {
-            logger.info("github review sending", {
-              reviewId,
-              status: last.status,
-            });
-            githubPost = await deps.githubReviewPoster!.postReview({
-              prUrl,
-              result: last,
-            });
-            githubDelivered = true;
-            logger.info("github review sent", { reviewId });
-          } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            logger.error("github review failed", { reviewId, err: message });
-            last = {
-              ...last,
-              status: "failed",
-              error: { code: "github_delivery_failed", message },
-            };
-          }
-        }
-
-        if (
-          replyToTeams &&
-          (last.status !== "failed" || last.error?.code !== "github_delivery_failed")
-        ) {
-          try {
-            if (!githubPost && deps.config.githubToken) {
-              try {
-                const details = await fetchGithubPullDetails(prUrl, {
-                  token: deps.config.githubToken,
-                });
-                githubPost = {
-                  status: "skipped",
-                  title: details.title,
-                  headSha: details.headSha,
-                };
-              } catch (err) {
-                const message =
-                  err instanceof Error ? err.message : String(err);
-                logger.warn("teams card metadata fetch failed", {
-                  reviewId,
-                  err: message,
-                });
-              }
-            }
-            logger.info("teams reply sending", {
-              reviewId,
-              status: last.status,
-            });
-            await deps.messenger.reply(
-              teamsConversationRef!,
-              buildReviewAdaptiveCard(last, {
-                prUrl,
-                prTitle: githubPost?.title || undefined,
-                headSha:
-                  githubPost?.headSha ?? last.metadata?.primaryHeadSha,
-                openUrl: githubPost?.htmlUrl ?? prUrl,
-              }),
-            );
-            logger.info("teams reply sent", { reviewId });
-          } catch (err) {
-            const message = err instanceof Error ? err.message : String(err);
-            logger.error("teams reply failed", { reviewId, err: message });
-            last = {
-              ...last,
-              status: "failed",
-              error: { code: "teams_delivery_failed", message },
-            };
-          }
-        }
-
-        if (last.status === "completed") {
-          break;
-        }
-        if (!isRetryable(last)) {
-          break;
-        }
-        if (attempt < retryMax) {
-          await sleep(backoffMs(attempt));
-        }
+      let last: ReviewResult;
+      if (addressedJob) {
+        // Old labels are already gone, so the check must run even if this fails.
+        await markReviewRunning(deps.pool, reviewId).catch((err: unknown) => {
+          const message = err instanceof Error ? err.message : String(err);
+          logger.error("could not mark review running", { reviewId, err: message });
+        });
+        last = await addressedJob.run({
+          prUrl,
+          reviewId,
+          isCurrent: () => newestAddressed.get(prUrl.toLowerCase()) === reviewId,
+        });
+      } else {
+        last = await runFullReview(reviewId, prUrl, teamsConversationRef, source);
       }
-      await markReviewFinished(deps.pool, reviewId, last!);
+      await markReviewFinished(deps.pool, reviewId, last);
       const finishFields = {
         reviewId,
-        status: last!.status,
-        ...(last!.error?.code ? { errorCode: last!.error.code } : {}),
+        status: last.status,
+        ...(last.error?.code ? { errorCode: last.error.code } : {}),
       };
-      if (last!.status === "completed") {
+      if (last.status === "completed") {
         logger.info("review finished", finishFields);
       } else {
         logger.error("review finished", finishFields);
@@ -277,8 +316,13 @@ export function createReviewWorker(deps: ReviewWorkerDeps): ReviewWorker {
     prUrl: string,
     teamsConversationRef: TeamsConversationRef | null,
     source: ReviewTriggerSource,
+    addressedJob: AddressedReviewJob | undefined,
   ) => {
-    const job = runJob(reviewId, prUrl, teamsConversationRef, source)
+    const prKey = prUrl.toLowerCase();
+    if (addressedJob) {
+      newestAddressed.set(prKey, reviewId);
+    }
+    const job = runJob(reviewId, prUrl, teamsConversationRef, source, addressedJob)
       .catch((err: unknown) => {
         // runJob already terminalizes its own errors; this guards the process
         // against anything thrown outside that handling (unattended operation).
@@ -287,12 +331,19 @@ export function createReviewWorker(deps: ReviewWorkerDeps): ReviewWorker {
       })
       .finally(() => {
         inFlight.delete(job);
+        if (newestAddressed.get(prKey) === reviewId) {
+          newestAddressed.delete(prKey);
+        }
       });
     inFlight.add(job);
   };
 
   return {
     async enqueue(input) {
+      const addressedJob = input.kind === "addressed" ? deps.addressedJob : undefined;
+      if (input.kind === "addressed" && !addressedJob) {
+        throw new Error("addressed re-review is not configured");
+      }
       const reviewId =
         input.reviewId ?? randomUUID().replace(/-/g, "");
       const claimed = await claimReview(deps.pool, {
@@ -318,6 +369,7 @@ export function createReviewWorker(deps: ReviewWorkerDeps): ReviewWorker {
         input.prUrl,
         input.teamsConversationRef ?? null,
         source,
+        addressedJob,
       );
       return { reviewId: effectiveReviewId, duplicated: false };
     },

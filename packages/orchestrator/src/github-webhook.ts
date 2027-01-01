@@ -1,11 +1,16 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import type { RepoConfig } from "@osos-reviewer/shared";
 import {
+  AGENT_REVIEW_ADDRESSED_LABEL,
+  AGENT_REVIEW_APPROVED_LABEL,
+} from "./addressed/labels.js";
+import {
   ORP_REVIEW_LABELS,
 } from "./github-review.js";
 import type { ReviewLogger } from "./log.js";
 import { detectBranchSyncPr } from "./branch-sync.js";
 import { isBrainDocsOnlyPr } from "./brain-docs.js";
+import type { ReviewKind } from "./worker.js";
 
 export type GithubWebhookWorker = {
   enqueue(input: {
@@ -13,6 +18,7 @@ export type GithubWebhookWorker = {
     idempotencyKey: string;
     teamsConversationRef: null;
     source: "github";
+    kind?: ReviewKind;
   }): Promise<{ reviewId: string; duplicated: boolean }>;
 };
 
@@ -40,6 +46,8 @@ export type HandleGithubWebhookOpts = {
   skipBranchSyncPrs?: boolean;
   /** Skip docs-only PRs whose changed files are all under the top-level `Brain/` folder (default true). */
   skipBrainDocsPrs?: boolean;
+  /** GITHUB_REVIEW_DELIVERY; when false the addressed re-review is ignored (default true). */
+  reviewDeliveryEnabled?: boolean;
   /**
    * Changed file paths of a PR (`owner/repo`, number), used for the docs-only Brain check.
    * May stop early at the first path outside `Brain/`. When omitted or failing, the PR
@@ -50,6 +58,12 @@ export type HandleGithubWebhookOpts = {
 
 const SIGNATURE_PREFIX = "sha256=";
 const TRIGGER_ACTIONS = new Set(["opened", "ready_for_review"]);
+/** A PR carrying any of these gets no full review on opened or ready for review. */
+const REVIEWED_LABELS = [
+  ...ORP_REVIEW_LABELS,
+  AGENT_REVIEW_ADDRESSED_LABEL,
+  AGENT_REVIEW_APPROVED_LABEL,
+];
 
 function normalizeSecret(secret: string): string {
   const trimmed = secret.trim();
@@ -90,6 +104,11 @@ export function verifyGithubSignature(
 
 export function githubReviewIdempotencyKey(prUrl: string, headSha: string): string {
   return `github:${prUrl.toLowerCase()}@${headSha}`;
+}
+
+/** Keyed on the delivery, so that re-adding the label on the same commit checks again. */
+export function addressedReviewIdempotencyKey(prUrl: string, deliveryId: string): string {
+  return `github-addressed:${prUrl.toLowerCase()}:${deliveryId}`;
 }
 
 function ignored(reason: string, extra: Record<string, unknown> = {}): GithubWebhookResult {
@@ -157,8 +176,13 @@ export async function handleGithubWebhook(
     }
 
     const action = typeof payload.action === "string" ? payload.action : "";
-    if (!TRIGGER_ACTIONS.has(action)) {
+    const addressed = action === "labeled";
+    if (!addressed && !TRIGGER_ACTIONS.has(action)) {
       return ignored("unsupported_action", { action: action || null });
+    }
+    // Only the label just added counts; the bot's own label changes arrive here too.
+    if (addressed && labelNames([payload.label])[0] !== AGENT_REVIEW_ADDRESSED_LABEL) {
+      return ignored("unsupported_label");
     }
 
     const pr = payload.pull_request;
@@ -169,6 +193,9 @@ export async function handleGithubWebhook(
 
     if (pr.draft !== false) {
       return ignored("draft_pull_request", { action });
+    }
+    if (addressed && pr.state === "closed") {
+      return ignored("closed_pull_request");
     }
 
     const fullName =
@@ -191,10 +218,16 @@ export async function handleGithubWebhook(
       return ignored("unconfigured_repository", { repository: fullName });
     }
 
-    const labels = labelNames(pr.labels);
-    const existing = ORP_REVIEW_LABELS.find((l) => labels.includes(l));
-    if (existing) {
-      return ignored("already_reviewed", { label: existing });
+    if (addressed) {
+      if (opts.reviewDeliveryEnabled === false) {
+        return ignored("delivery_disabled");
+      }
+    } else {
+      const labels = labelNames(pr.labels);
+      const existing = REVIEWED_LABELS.find((l) => labels.includes(l));
+      if (existing) {
+        return ignored("already_reviewed", { label: existing });
+      }
     }
 
     const head = isRecord(pr.head) ? pr.head : {};
@@ -207,46 +240,49 @@ export async function handleGithubWebhook(
     const baseRef = typeof base.ref === "string" ? base.ref : "";
     const title = typeof pr.title === "string" ? pr.title : "";
 
-    if (opts.skipBranchSyncPrs !== false) {
-      const syncCheck = detectBranchSyncPr({ headRef, baseRef, title });
-      if (syncCheck.isSync) {
-        logger.info("github webhook ignored: branch sync/promotion PR", {
-          delivery,
-          repository: fullName,
-          number,
-          headRef,
-          baseRef,
-          title,
-          matchReason: syncCheck.reason,
-        });
-        return ignored("branch_sync_pr", {
-          headRef,
-          baseRef,
-          matchReason: syncCheck.reason,
-        });
-      }
-    }
-
-    if (opts.skipBrainDocsPrs !== false && opts.listPullFilePaths) {
-      try {
-        const paths = await opts.listPullFilePaths(fullName, number);
-        if (isBrainDocsOnlyPr(paths)) {
-          logger.info("github webhook ignored: docs-only Brain PR", {
+    // The addressed label is an explicit request, so the automatic skips do not apply.
+    if (!addressed) {
+      if (opts.skipBranchSyncPrs !== false) {
+        const syncCheck = detectBranchSyncPr({ headRef, baseRef, title });
+        if (syncCheck.isSync) {
+          logger.info("github webhook ignored: branch sync/promotion PR", {
             delivery,
             repository: fullName,
             number,
-            files: paths.length,
+            headRef,
+            baseRef,
+            title,
+            matchReason: syncCheck.reason,
           });
-          return ignored("brain_docs_only_pr", { files: paths.length });
+          return ignored("branch_sync_pr", {
+            headRef,
+            baseRef,
+            matchReason: syncCheck.reason,
+          });
         }
-      } catch (err) {
-        // Fail open: runReview repeats the check on the diff before any Claude call.
-        logger.warn("github webhook: PR file list unavailable for the docs-only Brain check", {
-          delivery,
-          repository: fullName,
-          number,
-          err: err instanceof Error ? err.message : String(err),
-        });
+      }
+
+      if (opts.skipBrainDocsPrs !== false && opts.listPullFilePaths) {
+        try {
+          const paths = await opts.listPullFilePaths(fullName, number);
+          if (isBrainDocsOnlyPr(paths)) {
+            logger.info("github webhook ignored: docs-only Brain PR", {
+              delivery,
+              repository: fullName,
+              number,
+              files: paths.length,
+            });
+            return ignored("brain_docs_only_pr", { files: paths.length });
+          }
+        } catch (err) {
+          // Fail open: runReview repeats the check on the diff before any Claude call.
+          logger.warn("github webhook: PR file list unavailable for the docs-only Brain check", {
+            delivery,
+            repository: fullName,
+            number,
+            err: err instanceof Error ? err.message : String(err),
+          });
+        }
       }
     }
 
@@ -254,13 +290,16 @@ export async function handleGithubWebhook(
       typeof pr.html_url === "string" && pr.html_url
         ? pr.html_url
         : `https://github.com/${fullName}/pull/${number}`;
-    const idempotencyKey = githubReviewIdempotencyKey(prUrl, headSha);
+    const idempotencyKey = addressed
+      ? addressedReviewIdempotencyKey(prUrl, delivery || headSha)
+      : githubReviewIdempotencyKey(prUrl, headSha);
 
     const { reviewId, duplicated } = await opts.worker.enqueue({
       prUrl,
       idempotencyKey,
       teamsConversationRef: null,
       source: "github",
+      ...(addressed ? { kind: "addressed" as const } : {}),
     });
 
     logger.info("github webhook accepted", {

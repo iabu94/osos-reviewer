@@ -8,7 +8,7 @@ Mention **ReviewBot** in Microsoft Teams with a GitHub PR URL, or let a GitHub w
 - **Grounded in your standards**: retrieves rules from the Markdown [knowledge base](knowledge-base).
 - **Context-aware**: understands stacked PRs and can use Jira stories and toolbox seed data.
 - **Handles large PRs**: filters generated files and splits big diffs into clusters.
-- **Read-only**: Claude gets no edit, write or shell tools, and never approves a PR.
+- **Read-only**: Claude gets no edit, write or shell tools. Claude settings (including hooks) inside a PR's checkout are ignored. Only the [re-review after comments are addressed](#re-review-after-comments-are-addressed) can approve a PR.
 
 ## Contents
 
@@ -41,7 +41,7 @@ GitHub webhook ─> POST /github-hook ─┘        │
 
 The API, git worktrees and Claude Code run on the host. Docker provides Postgres, Ollama (embeddings) and an ngrok tunnel. Worktrees and per-PR index rows are removed after every review.
 
-Claude can use `Read` and four MCP tools:
+For a full review, Claude can use `Read` and four MCP tools:
 
 | Tool | Purpose |
 |------|---------|
@@ -58,7 +58,7 @@ Claude can use `Read` and four MCP tools:
 - Docker
 - [Claude Code](https://claude.com/claude-code) CLI (`claude`) on the host
 - Local clones of at least one backend and one frontend repo, with `git fetch` access
-- A GitHub token that can read those repos and write PR reviews and labels
+- A GitHub token that can read those repos and write PR reviews (including approvals) and labels
 - A Teams webhook secret and a reply channel (Power Automate flow or bot credentials)
 
 ### 1. Install and sign in
@@ -152,15 +152,42 @@ Add a repository webhook:
 - **Secret:** the value of `GITHUB_WEBHOOK_SECRET`
 - **Events:** Pull requests only
 
-A review starts when a non-draft PR is **opened** or marked **ready for review**. Accepted events return `202`. New pushes do not trigger another review.
+A review starts when a non-draft PR is **opened** or marked **ready for review**. Adding the `agent-review:addressed` label starts a [re-review](#re-review-after-comments-are-addressed); the "Pull requests" event already covers labels. Accepted events return `202`. New pushes do not trigger another review.
 
 Events that are ignored return `200` with a `reason`:
 
-- drafts, other events and other PR actions
+- drafts, other events, other PR actions and other added labels
 - repos not listed in `REPOS_JSON`
-- PRs already labelled `orp-review:pending` or `orp-review:completed`
-- branch-sync and promotion PRs (`SKIP_BRANCH_SYNC_PRS`)
-- PRs that only change files under the top-level `Brain/` folder (`SKIP_BRAIN_DOCS_PRS`)
+- opened or ready-for-review PRs already labelled `orp-review:pending`, `orp-review:completed`, `agent-review:addressed` or `agent-review:approved`
+- opened or ready-for-review branch-sync and promotion PRs (`SKIP_BRANCH_SYNC_PRS`)
+- opened or ready-for-review PRs that only change files under the top-level `Brain/` folder (`SKIP_BRAIN_DOCS_PRS`)
+- `agent-review:addressed` on a closed PR, or when GitHub delivery is off
+
+### Re-review after comments are addressed
+
+Add the `agent-review:addressed` label to have the comments on a PR checked. Anyone who can label PRs can trigger this. Removing and re-adding the label starts a new check.
+
+The check covers every comment, from people and bots: inline threads with their replies (including outdated and resolved ones), review summaries and conversation comments. The bot's own earlier results and failure notices are left out; with a GitHub App token it cannot look up its own login, so they are checked again as comments, unless the PR has no others. Outdated inline comments are judged with the code they were written on. It does not look for unrelated new problems.
+
+The old `orp-review:pending`, `gb-review:pending` and `agent-review:approved` labels are removed first. Claude (`ADDRESSED_REVIEW_MODEL`) then reads the comments, the diff and the PR and companion checkouts, and judges each comment as fixed, answered (a reply gives a reason that holds up against the code), no action needed, or open.
+
+| Outcome | GitHub review | Labels |
+|---------|---------------|--------|
+| Nothing open | `APPROVE` | Adds `agent-review:approved`; removes `orp-review:pending` and `gb-review:pending`; keeps `agent-review:addressed` |
+| Something open | `REQUEST_CHANGES`, listing each open item with a link and what is missing | Adds `orp-review:pending`; removes `agent-review:approved`, `orp-review:completed` and `agent-review:addressed` |
+| Could not check | `COMMENT` with the reason | Same as "something open" |
+
+- "Could not check" never approves. It covers a failed or timed-out check, new commits pushed during it, a PR with no comments, and a result that could not be posted.
+- "Could not check" withdraws the bot's earlier approval, which needs a token allowed to dismiss reviews. People's approvals are not touched.
+- PRs from forks cannot be checked and end as "could not check".
+- If the label is added again while a check is running, the newest check decides and the older one posts nothing.
+- If the server is killed during a check, nothing is posted. Add the label again.
+- Comments added or edited during the check are not approved over: the check runs again.
+- Timeouts and changed comments are retried up to `REVIEW_RETRY_MAX` times before ending as "could not check".
+- `gb-review:pending` is not put back.
+- Another reviewer's "changes requested" block stays until they clear it.
+- The token must be allowed to approve PRs. On PRs opened by the token's own account, the result is posted as `COMMENT`, with the same label changes.
+- No Teams message is sent.
 
 ### From the command line
 
@@ -177,11 +204,11 @@ Set `REQUIRE_DB=true` to index the PR's changes; clustered review of large PRs n
 
 ### Duplicate requests
 
-A repeated delivery of the same Teams message, or of the same GitHub PR at the same commit, returns the existing review instead of starting a new one. To re-run a review, including a failed one, post a new Teams message.
+A repeated delivery of the same Teams message, or of the same GitHub PR at the same commit, returns the existing review instead of starting a new one. To re-run a review, including a failed one, post a new Teams message. The [re-review](#re-review-after-comments-are-addressed) is keyed on the webhook delivery instead: adding the label again starts a new check.
 
 ## What gets posted
 
-GitHub delivery is on when `GITHUB_TOKEN` is set, unless `GITHUB_REVIEW_DELIVERY=false`. Everything posted starts with `[OR]`.
+GitHub delivery is on when `GITHUB_TOKEN` is set, unless `GITHUB_REVIEW_DELIVERY=false`. Everything posted starts with `[OR]`. A full review posts as follows; the re-review has its [own outcomes](#re-review-after-comments-are-addressed).
 
 | Outcome | GitHub review | Label |
 |---------|---------------|-------|
@@ -295,8 +322,9 @@ Settings are read from `.env` in the repo root. Defaults below are those used wh
 | `CLAUDE_CLI_PATH` | `claude` | Claude Code binary |
 | `REQUIRE_DB` | `false` | Use the database in CLI reviews |
 | `MAX_CONCURRENT_REVIEWS` | `2` | Reviews run in parallel |
-| `REVIEW_RETRY_MAX` | `2` | Retries after timeouts, database or delivery failures |
+| `REVIEW_RETRY_MAX` | `2` | Retries after timeouts, database or delivery failures, and of the re-check when comments change |
 | `REVIEW_TIMEOUT_MS` | `120000` | Time limit per Claude call |
+| `ADDRESSED_REVIEW_MODEL` | `sonnet` | Claude model for the re-review on `agent-review:addressed` |
 
 ### GitHub
 
@@ -333,7 +361,7 @@ Settings are read from `.env` in the repo root. Defaults below are those used wh
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `SINGLE_PASS_MAX_CHARS` | `30000` | Diff size above which a PR is clustered |
+| `SINGLE_PASS_MAX_CHARS` | `30000` | Diff size above which a PR is clustered. Also the most diff sent to the re-review |
 | `SINGLE_PASS_MAX_FILES` | `25` | File count above which a PR is clustered |
 | `CLUSTER_MAX_CHARS` | `40000` | Maximum diff size per cluster |
 | `CLUSTER_CONCURRENCY` | `2` | Clusters reviewed in parallel |

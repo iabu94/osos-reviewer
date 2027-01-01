@@ -1,4 +1,4 @@
-import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { mkdtemp, realpath, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execa } from "execa";
@@ -19,6 +19,15 @@ const DISALLOWED_TOOLS = [
   "NotebookEdit",
 ] as const;
 
+/** Read allow rules for each directory; `//abs/**` is an absolute-path rule. */
+async function readRules(dirs: (string | undefined)[]): Promise<string> {
+  const rules: string[] = [];
+  for (const dir of dirs) {
+    if (dir) rules.push(`Read(/${await realpath(dir)}/**)`);
+  }
+  return rules.join(",");
+}
+
 export async function runClaudeReview(opts: {
   prompt: string;
   claudeCliPath: string;
@@ -30,6 +39,9 @@ export async function runClaudeReview(opts: {
   addDirs?: string[];
   /** Structured-output schema; defaults to the review report schema. */
   jsonSchema?: object;
+  model?: string;
+  /** Only the Read tool, confined to cwd and addDirs, with no MCP server. */
+  readOnly?: boolean;
 }): Promise<{
   exitCode: number;
   stdout: string;
@@ -42,15 +54,31 @@ export async function runClaudeReview(opts: {
     // tool allow/deny must use --allowedTools / --disallowedTools; --strict-mcp-config
     // prevents loading the operator's other MCP servers.
     const mcpConfig = {
-      mcpServers: {
-        review: {
-          command: opts.mcpServerCommand,
-          args: opts.mcpServerArgs,
-        },
-      },
+      mcpServers: opts.readOnly
+        ? {}
+        : {
+            review: {
+              command: opts.mcpServerCommand,
+              args: opts.mcpServerArgs,
+            },
+          },
     };
     const configPath = join(configDir, "mcp.json");
     await writeFile(configPath, JSON.stringify(mcpConfig, null, 2));
+
+    let allowedTools = ALLOWED_TOOLS.join(",");
+    if (opts.readOnly) {
+      try {
+        allowedTools = await readRules([opts.cwd, ...(opts.addDirs ?? [])]);
+      } catch (err) {
+        return {
+          exitCode: 1,
+          stdout: "",
+          stderr: (err as Error).message,
+          timedOut: false,
+        };
+      }
+    }
 
     const args = [
       "-p",
@@ -64,10 +92,21 @@ export async function runClaudeReview(opts: {
       configPath,
       "--strict-mcp-config",
       "--allowedTools",
-      ALLOWED_TOOLS.join(","),
+      allowedTools,
       "--disallowedTools",
       DISALLOWED_TOOLS.join(","),
+      // The checkout is untrusted PR content, and its project settings can define
+      // hooks that run commands on the host, so only the host user's are loaded.
+      "--setting-sources",
+      "user",
     ];
+
+    if (opts.readOnly) {
+      args.push("--tools", "Read");
+    }
+    if (opts.model) {
+      args.push("--model", opts.model);
+    }
 
     for (const dir of opts.addDirs ?? []) {
       args.push("--add-dir", dir);

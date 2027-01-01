@@ -11,9 +11,15 @@ import {
   type TeamsMessenger,
   type TeamsWebhookWorker,
 } from "@osos-reviewer/teams";
+import { runAddressedCheck } from "./addressed/check.js";
+import { fetchPrComments } from "./addressed/comments.js";
+import { deliverAddressedOutcome } from "./addressed/deliver.js";
+import { createAddressedReviewJob } from "./addressed/job.js";
+import { clearLabelsForRecheck } from "./addressed/labels.js";
 import { createLogger } from "./log.js";
 import {
   fetchPrBaseBranch,
+  fetchPrHeadSha,
   listCompanionPulls,
   listOpenPullsForBase,
   resolvePrBranchesViaGithub,
@@ -138,6 +144,23 @@ export async function createTeamsRuntime(
         })
       : null;
 
+  let addressedJob;
+  if (config.githubReviewDelivery && config.githubToken) {
+    const github = { token: config.githubToken };
+    addressedJob = createAddressedReviewJob({
+      check: async (request) =>
+        runAddressedCheck(request, {
+          review: await buildReviewDeps(request.prUrl),
+          fetchComments: (url) => fetchPrComments(url, github),
+          fetchHeadSha: (url) => fetchPrHeadSha(url, github),
+        }),
+      deliver: (input) => deliverAddressedOutcome(input, github),
+      clearLabels: (url) => clearLabelsForRecheck(url, github),
+      retryMax: config.reviewRetryMax,
+      logger,
+    });
+  }
+
   const worker = createReviewWorker({
     pool,
     config,
@@ -145,6 +168,7 @@ export async function createTeamsRuntime(
     runReview,
     buildReviewDeps,
     githubReviewPoster,
+    addressedJob,
     logger,
   });
 

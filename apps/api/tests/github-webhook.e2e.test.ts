@@ -5,6 +5,7 @@ import type { INestApplication } from "@nestjs/common";
 import { GithubController } from "../src/github.controller.js";
 import { TeamsController } from "../src/teams.controller.js";
 import {
+  GITHUB_WEBHOOK_DELIVERY_ENABLED,
   GITHUB_WEBHOOK_REPOS,
   GITHUB_WEBHOOK_SECRET,
   TEAMS_WEBHOOK_LOGGER,
@@ -39,7 +40,10 @@ describe("GitHub webhook Nest e2e", () => {
   let app: INestApplication | undefined;
   const enqueues: unknown[] = [];
 
-  async function start(secret: string | undefined = SECRET) {
+  async function start(
+    secret: string | undefined = SECRET,
+    { deliveryEnabled = true } = {},
+  ) {
     enqueues.length = 0;
     const moduleRef = await Test.createTestingModule({
       controllers: [TeamsController, GithubController],
@@ -56,6 +60,7 @@ describe("GitHub webhook Nest e2e", () => {
           },
         },
         { provide: TEAMS_WEBHOOK_LOGGER, useValue: noopLogger },
+        { provide: GITHUB_WEBHOOK_DELIVERY_ENABLED, useValue: deliveryEnabled },
         { provide: GITHUB_WEBHOOK_SECRET, useValue: secret ?? "" },
         {
           provide: GITHUB_WEBHOOK_REPOS,
@@ -113,6 +118,42 @@ describe("GitHub webhook Nest e2e", () => {
         source: "github",
       },
     ]);
+  });
+
+  const labeledBody = () =>
+    prBody({ action: "labeled", label: { name: "agent-review:addressed" } });
+
+  function postLabeled(url: string) {
+    const body = labeledBody();
+    return post(url, body, {
+      "x-hub-signature-256": sign(body),
+      "x-github-event": "pull_request",
+      "x-github-delivery": "d-2",
+    });
+  }
+
+  it("POST /github-hook enqueues a re-review for the addressed label", async () => {
+    const url = await start();
+    const res = await postLabeled(url);
+    expect(res.status).toBe(202);
+    expect(enqueues).toEqual([
+      {
+        prUrl: "https://github.com/pbsgears/ososerp-web/pull/7",
+        idempotencyKey:
+          "github-addressed:https://github.com/pbsgears/ososerp-web/pull/7:d-2",
+        teamsConversationRef: null,
+        source: "github",
+        kind: "addressed",
+      },
+    ]);
+  });
+
+  it("ignores the addressed label when review delivery is disabled", async () => {
+    const url = await start(SECRET, { deliveryEnabled: false });
+    const res = await postLabeled(url);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toMatchObject({ reason: "delivery_disabled" });
+    expect(enqueues).toHaveLength(0);
   });
 
   it("duplicate delivery is reported as duplicated by the worker", async () => {
