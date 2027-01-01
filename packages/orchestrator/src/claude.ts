@@ -66,6 +66,20 @@ export async function runClaudeReview(opts: {
     const configPath = join(configDir, "mcp.json");
     await writeFile(configPath, JSON.stringify(mcpConfig, null, 2));
 
+    let allowedTools = ALLOWED_TOOLS.join(",");
+    if (opts.readOnly) {
+      try {
+        allowedTools = await readRules([opts.cwd, ...(opts.addDirs ?? [])]);
+      } catch (err) {
+        return {
+          exitCode: 1,
+          stdout: "",
+          stderr: (err as Error).message,
+          timedOut: false,
+        };
+      }
+    }
+
     const args = [
       "-p",
       "--output-format",
@@ -78,15 +92,16 @@ export async function runClaudeReview(opts: {
       configPath,
       "--strict-mcp-config",
       "--allowedTools",
-      opts.readOnly
-        ? await readRules([opts.cwd, ...(opts.addDirs ?? [])])
-        : ALLOWED_TOOLS.join(","),
+      allowedTools,
       "--disallowedTools",
       DISALLOWED_TOOLS.join(","),
     ];
 
     if (opts.readOnly) {
       args.push("--tools", "Read");
+      // The checkout is untrusted PR content and its project settings can
+      // define hooks, so only the host user's settings are loaded.
+      args.push("--setting-sources", "user");
     }
     if (opts.model) {
       args.push("--model", opts.model);

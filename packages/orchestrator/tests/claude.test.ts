@@ -1,5 +1,5 @@
-import { describe, it, expect, beforeAll } from "vitest";
-import { chmod, mkdtemp, readFile, realpath, writeFile } from "node:fs/promises";
+import { describe, it, expect, beforeAll, vi } from "vitest";
+import { chmod, mkdtemp, readdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -92,6 +92,7 @@ describe("runClaudeReview", () => {
     const after = (flag: string) => argv[argv.indexOf(flag) + 1];
     expect(after("--model")).toBe("sonnet");
     expect(after("--tools")).toBe("Read");
+    expect(after("--setting-sources")).toBe("user");
     expect(after("--allowedTools")).toBe(
       `Read(/${await realpath(binDir)}/**),Read(/${await realpath(otherDir)}/**)`,
     );
@@ -110,7 +111,34 @@ describe("runClaudeReview", () => {
     const argv = (await readFile(argvFile, "utf8")).split("\n");
     expect(argv).not.toContain("--model");
     expect(argv).not.toContain("--tools");
+    expect(argv).not.toContain("--setting-sources");
   });
+
+  it.each(["cwd", "addDirs"])(
+    "readOnly reports an unresolvable %s as a spawn failure and removes its temp dir",
+    async (which) => {
+      const missing = join(binDir, "missing");
+      const tmpRoot = await mkdtemp(join(tmpdir(), "fake-tmp-"));
+      vi.stubEnv("TMPDIR", tmpRoot);
+      try {
+        const result = await runClaudeReview({
+          prompt: "p",
+          claudeCliPath: okCli,
+          mcpServerCommand: "echo",
+          mcpServerArgs: [],
+          timeoutMs: 5_000,
+          cwd: which === "cwd" ? missing : binDir,
+          addDirs: which === "addDirs" ? [missing] : [],
+          readOnly: true,
+        });
+        expect(result).toMatchObject({ exitCode: 1, timedOut: false });
+        expect(result.stderr).toContain(missing);
+        expect(await readdir(tmpRoot)).toEqual([]);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
 
   it("sets timedOut when CLI exceeds timeout", async () => {
     const result = await runClaudeReview({
