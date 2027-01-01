@@ -1,6 +1,7 @@
 import { createHmac } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import {
+  addressedReviewIdempotencyKey,
   githubReviewIdempotencyKey,
   handleGithubWebhook,
   verifyGithubSignature,
@@ -25,12 +26,18 @@ function prPayload(overrides: {
   labels?: unknown[];
   headSha?: string;
   omitHead?: boolean;
+  label?: string;
+  state?: string;
+  title?: string;
 } = {}) {
   return {
     action: overrides.action ?? "opened",
     number: 42,
+    ...(overrides.label ? { label: { name: overrides.label } } : {}),
     pull_request: {
       number: 42,
+      state: overrides.state ?? "open",
+      ...(overrides.title ? { title: overrides.title } : {}),
       draft: overrides.draft ?? false,
       html_url: `https://github.com/${overrides.fullName ?? "pbsgears/ososerp"}/pull/42`,
       labels: overrides.labels ?? [],
@@ -60,7 +67,10 @@ async function send(
     secret?: string | undefined;
     worker?: GithubWebhookWorker;
     raw?: string;
-    delivery?: string;
+    /** null sends no delivery header. */
+    delivery?: string | null;
+    reviewDeliveryEnabled?: boolean;
+    listPullFilePaths?: () => Promise<string[]>;
   } = {},
 ) {
   const raw = opts.raw ?? JSON.stringify(payload);
@@ -73,7 +83,7 @@ async function send(
       headers: {
         signature,
         event: opts.event ?? "pull_request",
-        delivery: opts.delivery ?? "delivery-1",
+        delivery: opts.delivery === null ? undefined : (opts.delivery ?? "delivery-1"),
       },
       rawBody: body,
     },
@@ -81,6 +91,8 @@ async function send(
       secret: "secret" in opts ? opts.secret : secret,
       repos,
       worker: opts.worker ?? worker,
+      reviewDeliveryEnabled: opts.reviewDeliveryEnabled,
+      listPullFilePaths: opts.listPullFilePaths,
     },
   );
   return { result, calls };
@@ -167,7 +179,6 @@ describe("handleGithubWebhook", () => {
 
   it.each([
     "synchronize",
-    "labeled",
     "unlabeled",
     "closed",
     "edited",
@@ -187,11 +198,27 @@ describe("handleGithubWebhook", () => {
     expect(calls).toHaveLength(0);
   });
 
-  it.each(["orp-review:pending", "orp-review:completed"])(
+  it.each([
+    "orp-review:pending",
+    "orp-review:completed",
+    "agent-review:addressed",
+    "agent-review:approved",
+  ])(
     "ignores PRs already labeled %s",
     async (label) => {
       const { result, calls } = await send(
         prPayload({ labels: [{ id: 1, name: "bug" }, { id: 2, name: label }] }),
+      );
+      expect(result.body).toMatchObject({ status: "ignored", reason: "already_reviewed", label });
+      expect(calls).toHaveLength(0);
+    },
+  );
+
+  it.each(["agent-review:addressed", "agent-review:approved"])(
+    "ignores ready_for_review on a PR labeled %s",
+    async (label) => {
+      const { result, calls } = await send(
+        prPayload({ action: "ready_for_review", labels: [{ name: label }] }),
       );
       expect(result.body).toMatchObject({ status: "ignored", reason: "already_reviewed", label });
       expect(calls).toHaveLength(0);
@@ -327,6 +354,97 @@ describe("handleGithubWebhook", () => {
       { secret, repos, worker, skipBranchSyncPrs: false },
     );
     expect(result.status).toBe(202);
+    expect(calls).toHaveLength(1);
+  });
+});
+
+describe("handleGithubWebhook: agent-review:addressed", () => {
+  const url = "https://github.com/pbsgears/ososerp/pull/42";
+
+  function labeled(overrides: Parameters<typeof prPayload>[0] = {}) {
+    return prPayload({
+      action: "labeled",
+      label: "agent-review:addressed",
+      labels: [{ name: "agent-review:addressed" }, { name: "orp-review:pending" }],
+      ...overrides,
+    });
+  }
+
+  it("enqueues a re-review, even on a PR already reviewed", async () => {
+    const { result, calls } = await send(labeled());
+    expect(result).toEqual({
+      status: 202,
+      body: { status: "accepted", reviewId: "rid-gh", duplicated: false, prUrl: url },
+    });
+    expect(calls).toEqual([
+      {
+        prUrl: url,
+        idempotencyKey: `github-addressed:${url}:delivery-1`,
+        teamsConversationRef: null,
+        source: "github",
+        kind: "addressed",
+      },
+    ]);
+  });
+
+  it("keys on the delivery, not the commit", async () => {
+    const first = await send(labeled(), { delivery: "delivery-1" });
+    const readded = await send(labeled(), { delivery: "delivery-2" });
+    const redelivered = await send(labeled(), { delivery: "delivery-1" });
+    expect(readded.calls[0]!.idempotencyKey).not.toBe(first.calls[0]!.idempotencyKey);
+    expect(redelivered.calls[0]!.idempotencyKey).toBe(first.calls[0]!.idempotencyKey);
+  });
+
+  it("keys on the head SHA when the delivery header is missing", async () => {
+    const { calls } = await send(labeled(), { delivery: null });
+    expect(calls[0]!.idempotencyKey).toBe(`github-addressed:${url}:deadbeef`);
+  });
+
+  it("lowercases the PR URL in the key", () => {
+    expect(addressedReviewIdempotencyKey("https://github.com/A/B/pull/1", "D-1")).toBe(
+      "github-addressed:https://github.com/a/b/pull/1:D-1",
+    );
+  });
+
+  it.each(["orp-review:pending", "agent-review:approved", "bug"])(
+    "ignores adding %s to a PR that has the addressed label",
+    async (label) => {
+      const { result, calls } = await send(labeled({ label }));
+      expect(result.body).toMatchObject({ status: "ignored", reason: "unsupported_label" });
+      expect(calls).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    ["draft_pull_request", { draft: true }],
+    ["closed_pull_request", { state: "closed" }],
+    ["unconfigured_repository", { fullName: "someone/else" }],
+  ])("ignores with %s", async (reason, overrides) => {
+    const { result, calls } = await send(labeled(overrides));
+    expect(result.body).toMatchObject({ status: "ignored", reason });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("ignores the label when review delivery is disabled", async () => {
+    const { result, calls } = await send(labeled(), { reviewDeliveryEnabled: false });
+    expect(result).toEqual({
+      status: 200,
+      body: { status: "ignored", reason: "delivery_disabled" },
+    });
+    expect(calls).toHaveLength(0);
+  });
+
+  it("still enqueues a branch-sync PR", async () => {
+    const { calls } = await send(
+      labeled({ title: "chore(UI): Shipping FSC feature changes to FSC qa [FSC-00001]" }),
+    );
+    expect(calls).toHaveLength(1);
+  });
+
+  it("still enqueues a PR that only changes Brain/ files", async () => {
+    const { calls } = await send(labeled(), {
+      listPullFilePaths: async () => ["Brain/notes.md"],
+    });
     expect(calls).toHaveLength(1);
   });
 });

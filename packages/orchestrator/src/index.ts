@@ -38,6 +38,7 @@ export {
   handleGithubWebhook,
   verifyGithubSignature,
   githubReviewIdempotencyKey,
+  addressedReviewIdempotencyKey,
 } from "./github-webhook.js";
 export type {
   GithubWebhookWorker,

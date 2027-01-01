@@ -20,6 +20,7 @@ import {
   GITHUB_WEBHOOK_SKIP_BRANCH_SYNC,
   GITHUB_WEBHOOK_SKIP_BRAIN_DOCS,
   GITHUB_WEBHOOK_LIST_PULL_FILES,
+  GITHUB_WEBHOOK_DELIVERY_ENABLED,
 } from "./review-tokens.js";
 
 async function bootstrap(): Promise<void> {
@@ -71,6 +72,10 @@ async function bootstrap(): Promise<void> {
                 stopWhen: (path) => !isBrainDocsPath(path),
               })
           : null,
+      },
+      {
+        provide: GITHUB_WEBHOOK_DELIVERY_ENABLED,
+        useValue: runtime.config.githubReviewDelivery,
       },
       RuntimeShutdownService,
     ],
