@@ -29,6 +29,8 @@ function prPayload(overrides: {
   label?: string;
   state?: string;
   title?: string;
+  headRef?: string;
+  baseRef?: string;
 } = {}) {
   return {
     action: overrides.action ?? "opened",
@@ -41,7 +43,10 @@ function prPayload(overrides: {
       draft: overrides.draft ?? false,
       html_url: `https://github.com/${overrides.fullName ?? "pbsgears/ososerp"}/pull/42`,
       labels: overrides.labels ?? [],
-      ...(overrides.omitHead ? {} : { head: { sha: overrides.headSha ?? "deadbeef" } }),
+      ...(overrides.omitHead
+        ? {}
+        : { head: { sha: overrides.headSha ?? "deadbeef", ref: overrides.headRef } }),
+      ...(overrides.baseRef ? { base: { ref: overrides.baseRef } } : {}),
     },
     repository: { full_name: overrides.fullName ?? "pbsgears/ososerp" },
   };
@@ -435,16 +440,20 @@ describe("handleGithubWebhook: agent-review:addressed", () => {
   });
 
   it("still enqueues a branch-sync PR", async () => {
-    const { calls } = await send(
-      labeled({ title: "chore(UI): Shipping FSC feature changes to FSC qa [FSC-00001]" }),
-    );
+    const sync = { headRef: "fsc/v14/feature", baseRef: "fsc/v14/qa" };
+    const opened = await send(prPayload(sync));
+    expect(opened.result.body).toMatchObject({ status: "ignored", reason: "branch_sync_pr" });
+
+    const { calls } = await send(labeled(sync));
     expect(calls).toHaveLength(1);
   });
 
   it("still enqueues a PR that only changes Brain/ files", async () => {
-    const { calls } = await send(labeled(), {
-      listPullFilePaths: async () => ["Brain/notes.md"],
-    });
+    const brainOnly = { listPullFilePaths: async () => ["Brain/notes.md"] };
+    const opened = await send(prPayload(), brainOnly);
+    expect(opened.result.body).toMatchObject({ status: "ignored", reason: "brain_docs_only_pr" });
+
+    const { calls } = await send(labeled(), brainOnly);
     expect(calls).toHaveLength(1);
   });
 });
