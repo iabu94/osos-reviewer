@@ -29,6 +29,47 @@ function githubHeaders(token: string): HeadersInit {
   };
 }
 
+export type GithubApiOpts = { token: string; fetchImpl?: typeof fetch };
+
+/** Every item of a paged GitHub list, following `Link: rel="next"`. Throws on a non-2xx page. */
+export async function fetchAllPages<T>(url: string, opts: GithubApiOpts): Promise<T[]> {
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const items: T[] = [];
+  let next: string | undefined = url;
+  while (next) {
+    const res: Response = await fetchImpl(next, { headers: githubHeaders(opts.token) });
+    if (!res.ok) {
+      throw new Error(`GitHub list request failed with status ${res.status}: ${next}`);
+    }
+    items.push(...((await res.json()) as T[]));
+    next = res.headers
+      .get("link")
+      ?.split(",")
+      .find((part) => part.includes('rel="next"'))
+      ?.match(/<([^>]+)>/)?.[1];
+  }
+  return items;
+}
+
+/** Current head commit of a pull request. */
+export async function fetchPrHeadSha(prUrl: string, opts: GithubApiOpts): Promise<string> {
+  const { owner, repo, number } = parsePrUrl(prUrl);
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  const res = await fetchImpl(
+    `https://api.github.com/repos/${owner}/${repo}/pulls/${number}`,
+    { headers: githubHeaders(opts.token) },
+  );
+  if (!res.ok) {
+    throw new Error(`GitHub pull request lookup failed with status ${res.status}`);
+  }
+  const json = (await res.json()) as { head?: { sha?: string } };
+  const sha = json.head?.sha;
+  if (!sha) {
+    throw new Error("GitHub pull request lookup returned no head SHA");
+  }
+  return sha;
+}
+
 export async function fetchGithubPullDetails(
   prUrl: string,
   opts: { token: string; fetchImpl?: typeof fetch },
