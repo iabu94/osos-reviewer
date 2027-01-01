@@ -219,6 +219,10 @@ describe("runAddressedCheck", () => {
   it.each([
     ["nothing changed", thread()],
     [
+      "only the position of a comment changed",
+      thread().map((c) => ({ ...c, line: 9, outdated: true, diffHunk: "@@ -1 +9 @@" })),
+    ],
+    [
       "a deleted root leaves an unchanged reply as its own comment",
       [comment("C1", { key: "inline:2", kind: "inline", body: "Done in abc123" }), comment("C2")],
     ],
@@ -292,6 +296,23 @@ describe("runAddressedCheck", () => {
     expect(logger.error).toHaveBeenCalledWith(expect.any(String), {
       err: expect.stringContaining(logged),
     });
+  });
+
+  it.each<[string, (deps: Awaited<ReturnType<typeof setup>>["deps"]) => void]>([
+    ["the comments", (deps) => deps.fetchComments.mockRejectedValueOnce(new Error("GitHub down"))],
+    [
+      "the comments again",
+      (deps) =>
+        deps.fetchComments
+          .mockResolvedValueOnce([comment("C1"), comment("C2")])
+          .mockRejectedValueOnce(new Error("GitHub down")),
+    ],
+    ["the head commit", (deps) => deps.fetchHeadSha.mockRejectedValueOnce(new Error("GitHub down"))],
+  ])("does not approve when it cannot fetch %s", async (_name, fail) => {
+    const { deps, logger } = await setup();
+    fail(deps);
+    expect(await check(deps)).toMatchObject({ kind: "unchecked", code: "check_failed" });
+    expect(logger.error).toHaveBeenCalledWith(expect.any(String), { err: "GitHub down" });
   });
 
   it("always cleans up", async () => {

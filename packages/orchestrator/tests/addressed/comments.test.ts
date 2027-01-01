@@ -1,8 +1,8 @@
 import { describe, expect, it } from "vitest";
 import {
   ADDRESSED_MARKER_PREFIX,
-  commentKeys,
   fetchPrComments,
+  type PrComment,
 } from "../../src/addressed/comments.js";
 import { fetchPrHeadSha } from "../../src/github-pr.js";
 
@@ -43,6 +43,11 @@ function item(id: number, body: string, extra: Record<string, unknown> = {}) {
   };
 }
 
+/** Keys of all comments and replies. */
+function keys(comments: readonly PrComment[]): string[] {
+  return comments.flatMap((c) => [c.key, ...c.replies.map((r) => r.key)]);
+}
+
 function collect(sources: Parameters<typeof fakeGithub>[0]) {
   return fetchPrComments(PR_URL, { token: "t", fetchImpl: fakeGithub(sources) });
 }
@@ -65,10 +70,10 @@ describe("fetchPrComments", () => {
         url: "https://github.com/acme/be/pull/1#c1",
         path: "src/A.cs",
         line: 4,
+        outdated: false,
         replies: [{ key: "inline:2", author: "bob", body: "reply" }],
       },
     ]);
-    expect(commentKeys(comments)).toEqual(new Set(["inline:1", "inline:2"]));
   });
 
   it("keeps a reply whose root was deleted", async () => {
@@ -87,7 +92,7 @@ describe("fetchPrComments", () => {
         item(3, "second", { in_reply_to_id: 1 }),
       ],
     });
-    expect(commentKeys(comments)).toEqual(new Set(["inline:2", "inline:3"]));
+    expect(keys(comments)).toEqual(["inline:2", "inline:3"]);
   });
 
   it("keeps a reply to a reply in the root thread", async () => {
@@ -99,14 +104,28 @@ describe("fetchPrComments", () => {
       ],
     });
     expect(comments).toHaveLength(1);
-    expect(commentKeys(comments)).toEqual(new Set(["inline:1", "inline:2", "inline:3"]));
+    expect(keys(comments)).toEqual(["inline:1", "inline:2", "inline:3"]);
   });
 
-  it("uses original_line for outdated comments", async () => {
-    const [comment] = await collect({
-      inline: [item(1, "old", { path: "src/A.cs", line: null, original_line: 9 })],
+  it.each([
+    ["an outdated comment", { line: null, original_line: 9 }, { line: 9, outdated: true }],
+    ["an outdated comment without line", { original_line: 9 }, { line: 9, outdated: true }],
+    ["a current comment", { line: 4, original_line: 9 }, { line: 4, outdated: false }],
+    ["a file-level comment", { line: null, original_line: null }, { line: undefined, outdated: false }],
+  ])("sets line and outdated for %s", async (_name, position, expected) => {
+    const [comment] = await collect({ inline: [item(1, "x", { path: "src/A.cs", ...position })] });
+    expect({ line: comment!.line, outdated: comment!.outdated }).toEqual(expected);
+  });
+
+  it("keeps the last 1500 characters of the diff hunk", async () => {
+    const end = `${"x".repeat(1489)}\n+commented`; // 1500 characters
+    const comments = await collect({
+      inline: [
+        item(1, "long", { diff_hunk: `@@ -1 +1 @@\n${"y".repeat(50)}${end}` }),
+        item(2, "short", { diff_hunk: "@@ -1 +1 @@\n+a" }),
+      ],
     });
-    expect(comment!.line).toBe(9);
+    expect(comments.map((c) => c.diffHunk)).toEqual([end, "@@ -1 +1 @@\n+a"]);
   });
 
   it("includes human and bot comments from all three sources", async () => {
@@ -145,7 +164,7 @@ describe("fetchPrComments", () => {
     ],
     conversation: [item(4, `\n  ${ownResult}`, { user })],
   });
-  const allKeys = new Set(["inline:1", "review:2", "review:3", "conversation:4"]);
+  const allKeys = ["inline:1", "review:2", "review:3", "conversation:4"];
 
   /** Runs the collection with `/user` answered by `answer`, counting its calls. */
   async function collectWithUser(
@@ -173,15 +192,15 @@ describe("fetchPrComments", () => {
 
   it("keeps the same bodies from another author", async () => {
     const { comments } = await collectWithUser(ownPosts({ login: "mallory" }));
-    expect(commentKeys(comments)).toEqual(allKeys);
+    expect(keys(comments)).toEqual(allKeys);
   });
 
   it("keeps a matching body whose author was deleted", async () => {
     const { comments } = await collectWithUser(ownPosts(null));
-    expect(commentKeys(comments)).toEqual(allKeys);
+    expect(keys(comments)).toEqual(allKeys);
   });
 
-  it.each<[string, () => Response]>([
+  const noLogin: Array<[string, () => Response]> = [
     ["returns an error status", () => new Response("no", { status: 403 })],
     ["returns no login", () => json({})],
     ["returns invalid JSON", () => new Response("<html>", { status: 200 })],
@@ -191,10 +210,48 @@ describe("fetchPrComments", () => {
         throw new Error("network down");
       },
     ],
-  ])("keeps matching bodies when the login lookup %s", async (_name, answer) => {
-    const { comments, userCalls } = await collectWithUser(ownPosts(bot), answer);
-    expect(commentKeys(comments)).toEqual(allKeys);
-    expect(userCalls).toBe(1);
+  ];
+
+  it.each(noLogin)(
+    "returns nothing when only our posts are there and the login lookup %s",
+    async (_name, answer) => {
+      const own = ownPosts(bot);
+      const { comments, userCalls } = await collectWithUser(
+        {
+          ...own,
+          reviews: [
+            ...own.reviews,
+            item(5, "", { state: "APPROVED" }),
+            item(6, "draft", { state: "PENDING" }),
+          ],
+        },
+        answer,
+      );
+      expect(comments).toEqual([]);
+      expect(userCalls).toBe(1);
+    },
+  );
+
+  it.each(noLogin)(
+    "keeps everything when there is another comment and the login lookup %s",
+    async (_name, answer) => {
+      const own = ownPosts(bot);
+      const { comments } = await collectWithUser(
+        { ...own, conversation: [...own.conversation, item(5, "please fix")] },
+        answer,
+      );
+      expect(keys(comments)).toEqual([...allKeys, "conversation:5"]);
+    },
+  );
+
+  it("keeps everything when the only other comment is a reply and the login is unknown", async () => {
+    const { comments } = await collectWithUser(
+      {
+        inline: [item(1, ownFailure, { user: bot }), item(2, "still broken", { in_reply_to_id: 1 })],
+      },
+      () => json({}),
+    );
+    expect(keys(comments)).toEqual(["inline:1", "inline:2"]);
   });
 
   it("does not look up the login when no body matches a prefix", async () => {
