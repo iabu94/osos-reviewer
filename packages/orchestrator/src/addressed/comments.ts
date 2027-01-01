@@ -1,11 +1,14 @@
-import { fetchAllPages, type GithubApiOpts } from "../github-pr.js";
+import { fetchAllPages, fetchTokenLogin, type GithubApiOpts } from "../github-pr.js";
 import { withOrPrefix } from "../github-review-markdown.js";
 import { parsePrUrl } from "../review.js";
 
 /** First line of every re-review result we post. */
 export const ADDRESSED_MARKER_PREFIX = "<!-- review-orchestrator:addressed=";
 
-/** Our own posts that are not feedback to address, matched at the start of a body only. */
+/**
+ * How our own posts that are not feedback to address begin. Matched at the start
+ * of a body only, and only for posts by the token's account.
+ */
 const OWN_POST_PREFIXES = [
   ADDRESSED_MARKER_PREFIX,
   withOrPrefix("## Code review failed"),
@@ -43,7 +46,7 @@ type GithubInlineComment = GithubComment & {
 
 type GithubReview = GithubComment & { state?: string };
 
-function isOwnPost(c: GithubComment): boolean {
+function looksLikeOwnPost(c: GithubComment): boolean {
   const body = (c.body ?? "").trim();
   return OWN_POST_PREFIXES.some((prefix) => body.startsWith(prefix));
 }
@@ -95,16 +98,25 @@ export async function fetchPrComments(
 ): Promise<PrComment[]> {
   const { owner, repo, number } = parsePrUrl(prUrl);
   const api = `https://api.github.com/repos/${owner}/${repo}`;
-  const list = async <T extends GithubComment>(path: string): Promise<T[]> =>
-    (await fetchAllPages<T>(`${api}/${path}?per_page=100`, opts)).filter(
-      (c) => !isOwnPost(c),
-    );
+  const list = <T extends GithubComment>(path: string): Promise<T[]> =>
+    fetchAllPages<T>(`${api}/${path}?per_page=100`, opts);
 
-  const [inline, reviews, conversation] = await Promise.all([
+  const [allInline, allReviews, allConversation] = await Promise.all([
     list<GithubInlineComment>(`pulls/${number}/comments`),
     list<GithubReview>(`pulls/${number}/reviews`),
     list<GithubComment>(`issues/${number}/comments`),
   ]);
+
+  // Anyone can type our prefixes, so the author must match too. An unknown login
+  // keeps the comment: checking one too many is safe, dropping one is not.
+  const matching = [...allInline, ...allReviews, ...allConversation].some(looksLikeOwnPost);
+  const login = matching ? (await fetchTokenLogin(opts))?.toLowerCase() : undefined;
+  const isOwnPost = (c: GithubComment) =>
+    login !== undefined && c.user?.login?.toLowerCase() === login && looksLikeOwnPost(c);
+
+  const inline = allInline.filter((c) => !isOwnPost(c));
+  const reviews = allReviews.filter((c) => !isOwnPost(c));
+  const conversation = allConversation.filter((c) => !isOwnPost(c));
 
   return [
     ...inlineThreads(inline),

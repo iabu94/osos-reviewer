@@ -51,8 +51,11 @@ export async function fetchAllPages<T>(url: string, opts: GithubApiOpts): Promis
   return items;
 }
 
-/** Current head commit of a pull request. */
-export async function fetchPrHeadSha(prUrl: string, opts: GithubApiOpts): Promise<string> {
+/** `GET /repos/{owner}/{repo}/pulls/{n}` as JSON. Throws on a non-2xx response. */
+async function fetchPullJson(
+  prUrl: string,
+  opts: GithubApiOpts,
+): Promise<{ head?: { sha?: string }; base?: { ref?: string } }> {
   const { owner, repo, number } = parsePrUrl(prUrl);
   const fetchImpl = opts.fetchImpl ?? fetch;
   const res = await fetchImpl(
@@ -62,12 +65,33 @@ export async function fetchPrHeadSha(prUrl: string, opts: GithubApiOpts): Promis
   if (!res.ok) {
     throw new Error(`GitHub pull request lookup failed with status ${res.status}`);
   }
-  const json = (await res.json()) as { head?: { sha?: string } };
-  const sha = json.head?.sha;
+  return (await res.json()) as { head?: { sha?: string }; base?: { ref?: string } };
+}
+
+/** Current head commit of a pull request. */
+export async function fetchPrHeadSha(prUrl: string, opts: GithubApiOpts): Promise<string> {
+  const sha = (await fetchPullJson(prUrl, opts)).head?.sha;
   if (!sha) {
     throw new Error("GitHub pull request lookup returned no head SHA");
   }
   return sha;
+}
+
+/** Login of the account that owns the token (`GET /user`), or undefined when it cannot be read. */
+export async function fetchTokenLogin(opts: GithubApiOpts): Promise<string | undefined> {
+  const fetchImpl = opts.fetchImpl ?? fetch;
+  try {
+    const res = await fetchImpl("https://api.github.com/user", {
+      headers: githubHeaders(opts.token),
+    });
+    if (!res.ok) {
+      return undefined;
+    }
+    const json = (await res.json()) as { login?: string };
+    return typeof json.login === "string" ? json.login : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 export async function fetchGithubPullDetails(
@@ -150,17 +174,7 @@ export async function fetchPrBaseBranch(
   prUrl: string,
   opts: { token: string; fetchImpl?: typeof fetch },
 ): Promise<string> {
-  const { owner, repo, number } = parsePrUrl(prUrl);
-  const fetchImpl = opts.fetchImpl ?? fetch;
-  const res = await fetchImpl(
-    `https://api.github.com/repos/${owner}/${repo}/pulls/${number}`,
-    { headers: githubHeaders(opts.token) },
-  );
-  if (!res.ok) {
-    throw new Error(`GitHub pull request lookup failed with status ${res.status}`);
-  }
-  const json = (await res.json()) as { base?: { ref?: string } };
-  const ref = json.base?.ref;
+  const ref = (await fetchPullJson(prUrl, opts)).base?.ref;
   if (typeof ref !== "string" || !ref) {
     throw new Error("GitHub pull request lookup returned no base branch");
   }

@@ -134,17 +134,74 @@ describe("fetchPrComments", () => {
     expect(comments.map((c) => [c.ref, c.key])).toEqual([["C1", "review:4"]]);
   });
 
-  it("skips our re-review results and failure notices", async () => {
+  const ownResult = `${ADDRESSED_MARKER_PREFIX}r1 -->\n\n[OR] all addressed`;
+  const ownFailure = "## [OR] Code review failed\nboom";
+  const bot = { login: "or-bot" };
+  const ownPosts = (user: { login: string } | null) => ({
+    inline: [item(1, ownFailure, { user })],
+    reviews: [
+      item(2, ownResult, { state: "APPROVED", user }),
+      item(3, ownFailure, { state: "COMMENTED", user }),
+    ],
+    conversation: [item(4, `\n  ${ownResult}`, { user })],
+  });
+  const allKeys = new Set(["inline:1", "review:2", "review:3", "conversation:4"]);
+
+  /** Runs the collection with `/user` answered by `answer`, counting its calls. */
+  async function collectWithUser(
+    sources: Parameters<typeof fakeGithub>[0],
+    answer: () => Response = () => json({ login: "OR-Bot" }),
+  ) {
+    let userCalls = 0;
     const comments = await collect({
-      reviews: [
-        item(1, `${ADDRESSED_MARKER_PREFIX}r1 -->\n\n[OR] all addressed`, {
-          state: "APPROVED",
-        }),
-        item(2, "## [OR] Code review failed\nboom", { state: "COMMENTED" }),
-      ],
-      conversation: [item(3, `\n  ${ADDRESSED_MARKER_PREFIX}r2 -->`)],
+      ...sources,
+      pages: {
+        "https://api.github.com/user": () => {
+          userCalls += 1;
+          return answer();
+        },
+      },
     });
+    return { comments, userCalls };
+  }
+
+  it("skips our re-review results and failure notices", async () => {
+    const { comments, userCalls } = await collectWithUser(ownPosts(bot));
     expect(comments).toEqual([]);
+    expect(userCalls).toBe(1);
+  });
+
+  it("keeps the same bodies from another author", async () => {
+    const { comments } = await collectWithUser(ownPosts({ login: "mallory" }));
+    expect(commentKeys(comments)).toEqual(allKeys);
+  });
+
+  it("keeps a matching body whose author was deleted", async () => {
+    const { comments } = await collectWithUser(ownPosts(null));
+    expect(commentKeys(comments)).toEqual(allKeys);
+  });
+
+  it.each<[string, () => Response]>([
+    ["returns an error status", () => new Response("no", { status: 403 })],
+    ["returns no login", () => json({})],
+    ["returns invalid JSON", () => new Response("<html>", { status: 200 })],
+    [
+      "cannot be reached",
+      () => {
+        throw new Error("network down");
+      },
+    ],
+  ])("keeps matching bodies when the login lookup %s", async (_name, answer) => {
+    const { comments, userCalls } = await collectWithUser(ownPosts(bot), answer);
+    expect(commentKeys(comments)).toEqual(allKeys);
+    expect(userCalls).toBe(1);
+  });
+
+  it("does not look up the login when no body matches a prefix", async () => {
+    const { userCalls } = await collectWithUser({
+      conversation: [item(1, "please fix", { user: bot })],
+    });
+    expect(userCalls).toBe(0);
   });
 
   it("keeps a comment that quotes our result", async () => {
