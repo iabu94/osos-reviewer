@@ -17,7 +17,7 @@ import {
   selectPrCompanions,
   type ReviewDeps,
 } from "../review.js";
-import { commentKeys, type PrComment } from "./comments.js";
+import type { PrComment } from "./comments.js";
 import {
   buildAddressedPrompt,
   openItems,
@@ -41,7 +41,7 @@ export type AddressedCheckDeps = {
 const UNCHECKED = {
   no_comments: { reason: "There are no comments on this PR to check.", retryable: false },
   new_commits: { reason: "New commits were pushed during the check.", retryable: false },
-  new_comments: { reason: "New comments were added during the check.", retryable: true },
+  new_comments: { reason: "Comments were added or edited during the check.", retryable: true },
   claude_timeout: { reason: "The check timed out.", retryable: true },
   check_failed: { reason: "The check failed.", retryable: false },
 } as const;
@@ -74,6 +74,11 @@ function selectDiff(
   }
   omittedFiles.push(...triage.excluded.map((f) => f.path));
   return { diff: included.join("\n"), omittedFiles };
+}
+
+/** Bodies of all comments and replies, so a reply matches even if its root was deleted. */
+function bodiesByKey(comments: readonly PrComment[]): Map<string, string> {
+  return new Map(comments.flatMap((c) => [c, ...c.replies]).map((c) => [c.key, c.body]));
 }
 
 /** Checks out the PR and its companions in `reviewDir`, asks Claude, and decides. */
@@ -154,9 +159,9 @@ async function checkInDir(
   if ((await deps.fetchHeadSha(request.prUrl)) !== headSha) {
     return unchecked("new_commits");
   }
-  const checkedKeys = commentKeys(comments);
-  const currentKeys = commentKeys(await deps.fetchComments(request.prUrl));
-  if ([...currentKeys].some((key) => !checkedKeys.has(key))) {
+  const checked = bodiesByKey(comments);
+  const current = bodiesByKey(await deps.fetchComments(request.prUrl));
+  if ([...current].some(([key, body]) => checked.get(key) !== body)) {
     return unchecked("new_comments");
   }
 

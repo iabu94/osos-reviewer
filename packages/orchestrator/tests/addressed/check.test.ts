@@ -171,6 +171,12 @@ describe("runAddressedCheck", () => {
     reason: "New commits were pushed during the check.",
     retryable: false,
   };
+  const newComments = {
+    kind: "unchecked",
+    code: "new_comments",
+    reason: "Comments were added or edited during the check.",
+    retryable: true,
+  };
   const withNewReply = [
     comment("C1", { replies: [{ key: "inline:99", author: "bob", body: "Not yet" }] }),
     comment("C2"),
@@ -187,12 +193,39 @@ describe("runAddressedCheck", () => {
     deps.fetchComments
       .mockResolvedValueOnce([comment("C1"), comment("C2")])
       .mockResolvedValueOnce(withNewReply);
-    expect(await check(deps)).toEqual({
-      kind: "unchecked",
-      code: "new_comments",
-      reason: "New comments were added during the check.",
-      retryable: true,
-    });
+    expect(await check(deps)).toEqual(newComments);
+  });
+
+  /** An inline thread with one reply, and a conversation comment. */
+  const thread = (body = "Add a null check", reply = "Done in abc123") => [
+    comment("C1", {
+      key: "inline:1",
+      kind: "inline",
+      body,
+      replies: [{ key: "inline:2", author: "bob", body: reply }],
+    }),
+    comment("C2"),
+  ];
+
+  it.each([
+    ["comment", thread("Add a null check and a test")],
+    ["reply", thread(undefined, "Not done after all")],
+  ])("does not approve when a %s was edited during the check", async (_name, after) => {
+    const { deps } = await setup();
+    deps.fetchComments.mockResolvedValueOnce(thread()).mockResolvedValueOnce(after);
+    expect(await check(deps)).toEqual(newComments);
+  });
+
+  it.each([
+    ["nothing changed", thread()],
+    [
+      "a deleted root leaves an unchanged reply as its own comment",
+      [comment("C1", { key: "inline:2", kind: "inline", body: "Done in abc123" }), comment("C2")],
+    ],
+  ])("approves when %s", async (_name, after) => {
+    const { deps } = await setup();
+    deps.fetchComments.mockResolvedValueOnce(thread()).mockResolvedValueOnce(after);
+    expect(await check(deps)).toMatchObject({ kind: "approved", checked: 2 });
   });
 
   it("reports new commits when comments arrived as well", async () => {
