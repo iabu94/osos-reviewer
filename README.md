@@ -167,17 +167,21 @@ Events that are ignored return `200` with a `reason`:
 
 Add the `agent-review:addressed` label to have the comments on a PR checked. Anyone who can label PRs can trigger this. Removing and re-adding the label starts a new check.
 
-The check covers every comment, from people and bots: inline threads with their replies (including outdated and resolved ones), review summaries and conversation comments. The bot's own earlier results and failure notices are left out; with a GitHub App token it cannot look up its own login, so they are checked again as comments. It does not look for unrelated new problems.
+The check covers every comment, from people and bots: inline threads with their replies (including outdated and resolved ones), review summaries and conversation comments. The bot's own earlier results and failure notices are left out; with a GitHub App token it cannot look up its own login, so they are checked again as comments, unless the PR has no others. Outdated inline comments are judged with the code they were written on. It does not look for unrelated new problems.
 
 The old `orp-review:pending`, `gb-review:pending` and `agent-review:approved` labels are removed first. Claude (`ADDRESSED_REVIEW_MODEL`) then reads the comments, the diff and the PR and companion checkouts, and judges each comment as fixed, answered (a reply gives a reason that holds up against the code), no action needed, or open.
 
 | Outcome | GitHub review | Labels |
 |---------|---------------|--------|
-| Nothing open | `APPROVE` | Adds `agent-review:approved`; keeps `agent-review:addressed` |
-| Something open | `REQUEST_CHANGES`, listing each open item with a link and what is missing | Adds `orp-review:pending`; removes `agent-review:addressed` |
+| Nothing open | `APPROVE` | Adds `agent-review:approved`; removes `orp-review:pending` and `gb-review:pending`; keeps `agent-review:addressed` |
+| Something open | `REQUEST_CHANGES`, listing each open item with a link and what is missing | Adds `orp-review:pending`; removes `agent-review:approved`, `orp-review:completed` and `agent-review:addressed` |
 | Could not check | `COMMENT` with the reason | Same as "something open" |
 
-- "Could not check" covers a failed or timed-out check and new commits pushed during it. It never approves, and a PR with no comments is never approved.
+- "Could not check" never approves. It covers a failed or timed-out check, new commits pushed during it, a PR with no comments, and a result that could not be posted.
+- "Could not check" does not withdraw an approval the bot gave earlier. GitHub keeps that approval until it is dismissed or replaced.
+- PRs from forks cannot be checked and end as "could not check".
+- If the label is added again while a check is running, the newest check decides and the older one posts nothing.
+- If the server is killed during a check, nothing is posted. Add the label again.
 - Comments added or edited during the check are not approved over: the check runs again.
 - Timeouts and changed comments are retried up to `REVIEW_RETRY_MAX` times before ending as "could not check".
 - `gb-review:pending` is not put back.
@@ -318,7 +322,7 @@ Settings are read from `.env` in the repo root. Defaults below are those used wh
 | `CLAUDE_CLI_PATH` | `claude` | Claude Code binary |
 | `REQUIRE_DB` | `false` | Use the database in CLI reviews |
 | `MAX_CONCURRENT_REVIEWS` | `2` | Reviews run in parallel |
-| `REVIEW_RETRY_MAX` | `2` | Retries after timeouts, database or delivery failures |
+| `REVIEW_RETRY_MAX` | `2` | Retries after timeouts, database or delivery failures, and of the re-check when comments change |
 | `REVIEW_TIMEOUT_MS` | `120000` | Time limit per Claude call |
 | `ADDRESSED_REVIEW_MODEL` | `sonnet` | Claude model for the re-review on `agent-review:addressed` |
 
