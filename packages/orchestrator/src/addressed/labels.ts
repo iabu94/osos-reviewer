@@ -1,14 +1,19 @@
-import { githubHeaders, type GithubApiOpts } from "../github-pr.js";
-import { GithubDeliveryError, ORP_REVIEW_PENDING_LABEL } from "../github-review.js";
+import type { GithubApiOpts } from "../github-pr.js";
+import {
+  addLabel,
+  ORP_REVIEW_PENDING_LABEL,
+  removeLabel,
+  type LabelTarget,
+} from "../github-review.js";
 import { parsePrUrl } from "../review.js";
 
 export const AGENT_REVIEW_ADDRESSED_LABEL = "agent-review:addressed";
 export const AGENT_REVIEW_APPROVED_LABEL = "agent-review:approved";
 export const GB_REVIEW_PENDING_LABEL = "gb-review:pending";
 
-function labelsUrl(prUrl: string): string {
+function labelTarget(prUrl: string, opts: GithubApiOpts): LabelTarget {
   const { owner, repo, number } = parsePrUrl(prUrl);
-  return `https://api.github.com/repos/${owner}/${repo}/issues/${number}/labels`;
+  return { owner, repo, number, token: opts.token, fetchImpl: opts.fetchImpl ?? fetch };
 }
 
 export async function addPrLabel(
@@ -16,29 +21,16 @@ export async function addPrLabel(
   label: string,
   opts: GithubApiOpts,
 ): Promise<void> {
-  const res = await (opts.fetchImpl ?? fetch)(labelsUrl(prUrl), {
-    method: "POST",
-    headers: { ...githubHeaders(opts.token), "Content-Type": "application/json" },
-    body: JSON.stringify({ labels: [label] }),
-  });
-  if (!res.ok) {
-    throw new GithubDeliveryError(`add label ${label} failed with status ${res.status}`);
-  }
+  await addLabel(labelTarget(prUrl, opts), label);
 }
 
+/** A label that is not on the PR counts as removed. */
 export async function removePrLabel(
   prUrl: string,
   label: string,
   opts: GithubApiOpts,
 ): Promise<void> {
-  const res = await (opts.fetchImpl ?? fetch)(
-    `${labelsUrl(prUrl)}/${encodeURIComponent(label)}`,
-    { method: "DELETE", headers: githubHeaders(opts.token) },
-  );
-  // 404: the label is not on the PR (or does not exist in the repo).
-  if (!res.ok && res.status !== 404) {
-    throw new GithubDeliveryError(`remove label ${label} failed with status ${res.status}`);
-  }
+  await removeLabel(labelTarget(prUrl, opts), label);
 }
 
 /** Removes the labels left by earlier reviews. Tries all of them, then throws the first failure. */

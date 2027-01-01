@@ -1,5 +1,5 @@
 import type { FindingSeverity, ReviewResult } from "@osos-reviewer/shared";
-import { fetchGithubPullDetails } from "./github-pr.js";
+import { fetchGithubPullDetails, githubHeaders } from "./github-pr.js";
 import {
   buildGithubReviewPayload,
   DEFAULT_MIN_ACTIONABLE_SEVERITY,
@@ -52,14 +52,7 @@ export const ORP_REVIEW_LABELS = [
   ORP_REVIEW_COMPLETED_LABEL,
 ] as const;
 
-function githubHeaders(token: string): HeadersInit {
-  return {
-    Authorization: `Bearer ${token}`,
-    Accept: "application/vnd.github+json",
-  };
-}
-
-type LabelTarget = {
+export type LabelTarget = {
   owner: string;
   repo: string;
   number: number;
@@ -71,7 +64,7 @@ function labelsUrl(t: LabelTarget): string {
   return `https://api.github.com/repos/${t.owner}/${t.repo}/issues/${t.number}/labels`;
 }
 
-async function addLabel(t: LabelTarget, label: GithubReviewLabel): Promise<void> {
+export async function addLabel(t: LabelTarget, label: string): Promise<void> {
   const res = await t.fetchImpl(labelsUrl(t), {
     method: "POST",
     headers: {
@@ -87,9 +80,9 @@ async function addLabel(t: LabelTarget, label: GithubReviewLabel): Promise<void>
   }
 }
 
-async function removeLabel(
+export async function removeLabel(
   t: LabelTarget,
-  label: GithubReviewLabel,
+  label: string,
 ): Promise<void> {
   const res = await t.fetchImpl(
     `${labelsUrl(t)}/${encodeURIComponent(label)}`,
