@@ -277,7 +277,11 @@ export function createReviewWorker(deps: ReviewWorkerDeps): ReviewWorker {
     try {
       let last: ReviewResult;
       if (addressedJob) {
-        await markReviewRunning(deps.pool, reviewId);
+        // Old labels are already gone, so the check must run even if this fails.
+        await markReviewRunning(deps.pool, reviewId).catch((err: unknown) => {
+          const message = err instanceof Error ? err.message : String(err);
+          logger.error("could not mark review running", { reviewId, err: message });
+        });
         last = await addressedJob.run({ prUrl, reviewId });
       } else {
         last = await runFullReview(reviewId, prUrl, teamsConversationRef, source);

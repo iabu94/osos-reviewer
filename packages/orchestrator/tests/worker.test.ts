@@ -910,6 +910,42 @@ describeDb("createReviewWorker", () => {
     expect(await getReviewByIdempotencyKey(pool, "no-job")).toBeFalsy();
     expect(runReview).not.toHaveBeenCalled();
   });
+
+  it("still runs an addressed job when it cannot be marked running", async () => {
+    let failures = 1;
+    const flakyPool = {
+      query: async (sql: string, params?: unknown[]) => {
+        if (sql.includes("status = 'running'") && failures-- > 0) {
+          throw new Error("connection reset");
+        }
+        return pool.query(sql, params);
+      },
+    } as unknown as Pool;
+    const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
+    const addressedJob = fakeAddressedJob();
+    const worker = createReviewWorker({
+      pool: flakyPool,
+      config: baseConfig(),
+      messenger: createFakeTeamsMessenger(),
+      runReview: vi.fn(),
+      buildReviewDeps: async () => fakeDeps,
+      addressedJob,
+      logger,
+      maxConcurrent: 1,
+    });
+    const first = await worker.enqueue({ prUrl, idempotencyKey: "mark-fails", kind: "addressed" });
+    await worker.enqueue({ prUrl, idempotencyKey: "mark-next", kind: "addressed" });
+    await worker.drain();
+
+    expect(addressedJob.run).toHaveBeenCalledTimes(2);
+    expect(addressedJob.run).toHaveBeenCalledWith({ prUrl, reviewId: first.reviewId });
+    expect(logger.error).toHaveBeenCalledWith(
+      "could not mark review running",
+      expect.objectContaining({ reviewId: first.reviewId, err: "connection reset" }),
+    );
+    expect((await getReviewByIdempotencyKey(pool, "mark-fails"))?.status).toBe("completed");
+    expect((await getReviewByIdempotencyKey(pool, "mark-next"))?.status).toBe("completed");
+  });
 });
 
 function fakeAddressedJob(
