@@ -16,6 +16,7 @@ import type { Pool } from "pg";
 import { GithubDeliveryError } from "../src/github-review.js";
 import type { GithubReviewPoster } from "../src/github-review.js";
 import { createReviewWorker } from "../src/worker.js";
+import type { AddressedReviewJob } from "../src/addressed/job.js";
 import type { ReviewDeps } from "../src/review.js";
 
 const url = resolveTestDatabaseUrl();
@@ -816,7 +817,110 @@ describeDb("createReviewWorker", () => {
     expect(row?.status).toBe("failed");
     expect(row?.error_code).toBe("worker_error");
   });
+
+  it.each([
+    { status: "completed" as const, errorCode: null },
+    { status: "failed" as const, errorCode: "no_comments" },
+  ])(
+    "runs an addressed job instead of a review and records it as $status",
+    async ({ status, errorCode }) => {
+      const runReview = vi.fn();
+      const buildReviewDeps = vi.fn(async () => fakeDeps);
+      const postReview = vi.fn();
+      const messenger = createFakeTeamsMessenger();
+      const addressedJob = fakeAddressedJob(async ({ reviewId }) => ({
+        reviewId,
+        status,
+        ...(errorCode ? { error: { code: errorCode, message: "none" } } : {}),
+      }));
+      const worker = createReviewWorker({
+        pool,
+        config: { ...baseConfig(), githubReviewDelivery: true },
+        messenger,
+        githubReviewPoster: { postReview },
+        runReview,
+        buildReviewDeps,
+        addressedJob,
+      });
+      const { reviewId } = await worker.enqueue({
+        prUrl,
+        idempotencyKey: `addressed-${status}`,
+        teamsConversationRef,
+        kind: "addressed",
+      });
+      await worker.drain();
+
+      expect(addressedJob.run).toHaveBeenCalledTimes(1);
+      expect(addressedJob.run).toHaveBeenCalledWith({ prUrl, reviewId });
+      expect(runReview).not.toHaveBeenCalled();
+      expect(buildReviewDeps).not.toHaveBeenCalled();
+      expect(postReview).not.toHaveBeenCalled();
+      expect(messenger.sent).toHaveLength(0);
+      const row = await getReviewByIdempotencyKey(pool, `addressed-${status}`);
+      expect(row?.status).toBe(status);
+      expect(row?.error_code).toBe(errorCode);
+      expect(row?.attempt_count).toBe(1);
+    },
+  );
+
+  it("clears labels for an addressed job while it still waits for a slot", async () => {
+    const gate = deferred<void>();
+    const addressedJob = fakeAddressedJob();
+    const worker = createReviewWorker({
+      pool,
+      config: baseConfig(),
+      messenger: createFakeTeamsMessenger(),
+      runReview: async (req) => {
+        await gate.promise;
+        return {
+          reviewId: req.reviewId,
+          status: "completed",
+          report: { summary: NO_FINDINGS_SUMMARY, findings: [] },
+        };
+      },
+      buildReviewDeps: async () => fakeDeps,
+      addressedJob,
+      maxConcurrent: 1,
+    });
+    await worker.enqueue({ prUrl, idempotencyKey: "slot-full", source: "github" });
+    await worker.enqueue({ prUrl, idempotencyKey: "slot-addressed", kind: "addressed" });
+
+    await vi.waitFor(() => expect(addressedJob.clearLabels).toHaveBeenCalledWith(prUrl));
+    await new Promise((r) => setTimeout(r, 50));
+    expect(addressedJob.run).not.toHaveBeenCalled();
+
+    gate.resolve();
+    await worker.drain();
+    expect(addressedJob.run).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects an addressed job when none is configured, writing no row", async () => {
+    const runReview = vi.fn();
+    const worker = createReviewWorker({
+      pool,
+      config: baseConfig(),
+      messenger: createFakeTeamsMessenger(),
+      runReview,
+      buildReviewDeps: async () => fakeDeps,
+    });
+    await expect(
+      worker.enqueue({ prUrl, idempotencyKey: "no-job", kind: "addressed" }),
+    ).rejects.toThrow("not configured");
+    await worker.drain();
+    expect(await getReviewByIdempotencyKey(pool, "no-job")).toBeFalsy();
+    expect(runReview).not.toHaveBeenCalled();
+  });
 });
+
+function fakeAddressedJob(
+  run: AddressedReviewJob["run"] = async ({ reviewId }) => ({
+    reviewId,
+    status: "completed",
+    report: { summary: "All 1 checked comments are addressed.", findings: [] },
+  }),
+) {
+  return { clearLabels: vi.fn(async (_prUrl: string) => {}), run: vi.fn(run) };
+}
 
 function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;

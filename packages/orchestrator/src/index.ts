@@ -57,7 +57,13 @@ export type {
   ReviewWorkerDeps,
   EnqueueInput,
   ReviewTriggerSource,
+  ReviewKind,
 } from "./worker.js";
+export { createAddressedReviewJob } from "./addressed/job.js";
+export {
+  AGENT_REVIEW_ADDRESSED_LABEL,
+  AGENT_REVIEW_APPROVED_LABEL,
+} from "./addressed/labels.js";
 export {
   createTeamsRuntime,
   resolveMcpLaunch,
