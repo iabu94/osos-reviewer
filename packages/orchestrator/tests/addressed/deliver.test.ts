@@ -270,6 +270,119 @@ describe("deliverAddressedOutcome", () => {
     expect(labelCalls(calls)).toEqual(OPEN_LABELS);
   });
 
+  describe("withdrawing earlier approvals", () => {
+    const earlier = "<!-- review-orchestrator:addressed=r0 -->\n\n[OR] All 2 comments are addressed.";
+    const review = (id: number, extra: Record<string, unknown> = {}) => ({
+      id,
+      state: "APPROVED",
+      body: earlier,
+      user: { login: "or-bot", type: "User" },
+      ...extra,
+    });
+    const dismissal = (id: number) => ({
+      method: "PUT",
+      url: `${REVIEWS}/${id}/dismissals`,
+      body: {
+        message: "Withdrawn: the latest re-check could not be completed.",
+        event: "DISMISS",
+      },
+    });
+    const dismissals = (calls: Call[]) => calls.filter((c) => c.method === "PUT");
+    const userCalls = (calls: Call[]) => calls.filter((c) => c.url.endsWith("/user"));
+
+    /** A PR with `reviews`, keeping what is posted. `login` is the token's, if it can be read. */
+    function withReviews(
+      reviews: unknown[],
+      opts: { login?: string; dismiss?: (id: number) => Response | undefined } = {},
+    ) {
+      const all = [...reviews];
+      return fakeGithub((c) => {
+        if (c.url === "https://api.github.com/user") {
+          return opts.login ? new Response(JSON.stringify({ login: opts.login })) : status(403);
+        }
+        if (c.method === "PUT") {
+          return opts.dismiss?.(Number(c.url.split("/").at(-2)));
+        }
+        if (c.url === REVIEWS) {
+          all.push({ id: 99, state: "COMMENTED", body: c.body.body });
+        }
+        return c.method === "GET" ? new Response(JSON.stringify(all)) : undefined;
+      });
+    }
+
+    it("dismisses every own approval after posting and setting the labels", async () => {
+      const { calls, opts } = withReviews([review(1), review(2)], { login: "OR-Bot" });
+      await deliver(unchecked, opts);
+      expect(reviewPosts(calls)).toHaveLength(1);
+      expect(labelCalls(calls)).toEqual(OPEN_LABELS);
+      expect(calls.slice(-2)).toEqual([dismissal(1), dismissal(2)]);
+      expect(dismissals(calls)).toHaveLength(2);
+      expect(calls.filter((c) => c.url.startsWith(`${REVIEWS}?`))).toHaveLength(1);
+      expect(userCalls(calls)).toHaveLength(1);
+    });
+
+    it.each([
+      ["another person's approval", { user: { login: "mallory", type: "User" } }, 1],
+      ["another bot's approval", { user: { login: "other[bot]", type: "Bot" } }, 1],
+      ["an approval whose author was deleted", { user: null }, 1],
+      ["our approval without the marker", { body: "LGTM" }, 0],
+      ["our approval quoting the marker", { body: `> ${earlier}` }, 0],
+      ["our approval without a body", { body: null }, 0],
+      ["an approval already dismissed", { state: "DISMISSED" }, 0],
+    ])("leaves %s alone", async (_name, extra, lookups) => {
+      const { calls, opts } = withReviews([review(1, extra)], { login: "or-bot" });
+      await deliver(unchecked, opts);
+      expect(dismissals(calls)).toEqual([]);
+      expect(userCalls(calls)).toHaveLength(lookups);
+    });
+
+    it("dismisses only a bot's approval when the login is unknown", async () => {
+      const { calls, opts } = withReviews([
+        review(1, { user: { login: "or[bot]", type: "Bot" } }),
+        review(2),
+        review(3, { user: null }),
+      ]);
+      await deliver(unchecked, opts);
+      expect(dismissals(calls)).toEqual([dismissal(1)]);
+    });
+
+    it("tries every dismissal, then throws, and retries without posting again", async () => {
+      let refused = true;
+      const { calls, opts } = withReviews([review(1), review(2)], {
+        login: "or-bot",
+        dismiss: (id) => (refused && id === 1 ? status(403) : undefined),
+      });
+      const err = await failure(deliver(unchecked, opts));
+      expect(err.reviewPosted).toBe(true);
+      expect(err.message).toBe("github_delivery_failed: dismiss review failed with status 403");
+      expect(labelCalls(calls)).toEqual(OPEN_LABELS);
+      expect(dismissals(calls)).toEqual([dismissal(1), dismissal(2)]);
+
+      refused = false;
+      calls.length = 0;
+      await deliver(unchecked, opts);
+      expect(reviewPosts(calls)).toEqual([]);
+      expect(dismissals(calls)).toContainEqual(dismissal(1));
+    });
+
+    it.each([
+      ["approved", approved],
+      ["open", open],
+    ])("dismisses nothing when the outcome is %s", async (_name, outcome) => {
+      const { calls, opts } = withReviews([review(1)], { login: "or-bot" });
+      await deliver(outcome, opts);
+      expect(dismissals(calls)).toEqual([]);
+    });
+
+    it("dismisses nothing when this review's own verdict is already posted", async () => {
+      const own = review(2, { body: renderAddressedBody("r1", approved) });
+      const { calls, opts } = withReviews([review(1), own], { login: "or-bot" });
+      await deliver(unchecked, opts);
+      expect(dismissals(calls)).toEqual([]);
+      expect(labelCalls(calls)).toEqual([]);
+    });
+  });
+
   it("ignores the marker of another review and quoted markers", async () => {
     const { calls, opts } = fakeGithub((c) =>
       c.method === "GET"

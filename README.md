@@ -178,7 +178,7 @@ The old `orp-review:pending`, `gb-review:pending` and `agent-review:approved` la
 | Could not check | `COMMENT` with the reason | Same as "something open" |
 
 - "Could not check" never approves. It covers a failed or timed-out check, new commits pushed during it, a PR with no comments, and a result that could not be posted.
-- "Could not check" does not withdraw an approval the bot gave earlier. GitHub keeps that approval until it is dismissed or replaced.
+- "Could not check" withdraws the bot's earlier approval, which needs a token allowed to dismiss reviews. People's approvals are not touched.
 - PRs from forks cannot be checked and end as "could not check".
 - If the label is added again while a check is running, the newest check decides and the older one posts nothing.
 - If the server is killed during a check, nothing is posted. Add the label again.

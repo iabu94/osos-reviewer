@@ -58,6 +58,7 @@ A comment without a verdict counts as open.
 
 "Could not check" means a failure or timeout after the normal retries, no comments
 on the PR, or new commits pushed during the check. It never approves.
+It also withdraws (dismisses) the bot's own earlier approvals, never a person's.
 `gb-review:pending` is not put back, since only `orp-review:pending` was requested.
 
 On PRs opened by the token's own account, GitHub refuses both `APPROVE` and
