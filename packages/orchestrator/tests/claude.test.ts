@@ -100,7 +100,7 @@ describe("runClaudeReview", () => {
     expect(argv.join("\n")).not.toContain("mcp__review__");
   });
 
-  it("passes neither --model nor --tools by default", async () => {
+  it("passes neither --model nor --tools by default, but still ignores project settings", async () => {
     await runClaudeReview({
       prompt: "p",
       claudeCliPath: okCli,
@@ -111,7 +111,7 @@ describe("runClaudeReview", () => {
     const argv = (await readFile(argvFile, "utf8")).split("\n");
     expect(argv).not.toContain("--model");
     expect(argv).not.toContain("--tools");
-    expect(argv).not.toContain("--setting-sources");
+    expect(argv[argv.indexOf("--setting-sources") + 1]).toBe("user");
   });
 
   it.each(["cwd", "addDirs"])(

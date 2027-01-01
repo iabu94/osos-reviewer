@@ -8,7 +8,7 @@ Mention **ReviewBot** in Microsoft Teams with a GitHub PR URL, or let a GitHub w
 - **Grounded in your standards**: retrieves rules from the Markdown [knowledge base](knowledge-base).
 - **Context-aware**: understands stacked PRs and can use Jira stories and toolbox seed data.
 - **Handles large PRs**: filters generated files and splits big diffs into clusters.
-- **Read-only**: Claude gets no edit, write or shell tools. Only the [re-review after comments are addressed](#re-review-after-comments-are-addressed) can approve a PR.
+- **Read-only**: Claude gets no edit, write or shell tools. Claude settings (including hooks) inside a PR's checkout are ignored. Only the [re-review after comments are addressed](#re-review-after-comments-are-addressed) can approve a PR.
 
 ## Contents
 

@@ -95,13 +95,14 @@ export async function runClaudeReview(opts: {
       allowedTools,
       "--disallowedTools",
       DISALLOWED_TOOLS.join(","),
+      // The checkout is untrusted PR content, and its project settings can define
+      // hooks that run commands on the host, so only the host user's are loaded.
+      "--setting-sources",
+      "user",
     ];
 
     if (opts.readOnly) {
       args.push("--tools", "Read");
-      // The checkout is untrusted PR content and its project settings can
-      // define hooks, so only the host user's settings are loaded.
-      args.push("--setting-sources", "user");
     }
     if (opts.model) {
       args.push("--model", opts.model);
