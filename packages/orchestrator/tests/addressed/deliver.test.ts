@@ -87,9 +87,12 @@ const unchecked: AddressedOutcome = {
 const APPROVED_LABELS = [
   label.add("agent-review:approved"),
   label.remove("orp-review:pending"),
+  label.remove("gb-review:pending"),
 ];
 const OPEN_LABELS = [
   label.add("orp-review:pending"),
+  label.remove("agent-review:approved"),
+  label.remove("orp-review:completed"),
   label.remove("agent-review:addressed"),
 ];
 

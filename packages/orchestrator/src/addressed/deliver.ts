@@ -1,6 +1,10 @@
 import { fetchAllPages, githubHeaders, type GithubApiOpts } from "../github-pr.js";
 import { withOrPrefix } from "../github-review-markdown.js";
-import { GithubDeliveryError, ORP_REVIEW_PENDING_LABEL } from "../github-review.js";
+import {
+  GithubDeliveryError,
+  ORP_REVIEW_COMPLETED_LABEL,
+  ORP_REVIEW_PENDING_LABEL,
+} from "../github-review.js";
 import { parsePrUrl } from "../review.js";
 import type { AddressedOutcome } from "./check.js";
 import { ADDRESSED_MARKER_PREFIX } from "./comments.js";
@@ -8,6 +12,7 @@ import {
   addPrLabel,
   AGENT_REVIEW_ADDRESSED_LABEL,
   AGENT_REVIEW_APPROVED_LABEL,
+  GB_REVIEW_PENDING_LABEL,
   removePrLabel,
 } from "./labels.js";
 import type { OpenItem } from "./verdicts.js";
@@ -153,8 +158,11 @@ export async function deliverAddressedOutcome(
     if (outcome.kind === "approved") {
       await addPrLabel(prUrl, AGENT_REVIEW_APPROVED_LABEL, opts);
       await removePrLabel(prUrl, ORP_REVIEW_PENDING_LABEL, opts);
+      await removePrLabel(prUrl, GB_REVIEW_PENDING_LABEL, opts);
     } else {
       await addPrLabel(prUrl, ORP_REVIEW_PENDING_LABEL, opts);
+      await removePrLabel(prUrl, AGENT_REVIEW_APPROVED_LABEL, opts);
+      await removePrLabel(prUrl, ORP_REVIEW_COMPLETED_LABEL, opts);
       await removePrLabel(prUrl, AGENT_REVIEW_ADDRESSED_LABEL, opts);
     }
   } catch (err) {
