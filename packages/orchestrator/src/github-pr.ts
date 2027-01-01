@@ -22,7 +22,7 @@ export type GithubPullDetails = {
   author?: string;
 };
 
-function githubHeaders(token: string): HeadersInit {
+export function githubHeaders(token: string): HeadersInit {
   return {
     Authorization: `Bearer ${token}`,
     Accept: "application/vnd.github+json",
