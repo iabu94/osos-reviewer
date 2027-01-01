@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeAll } from "vitest";
-import { chmod, mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdtemp, readFile, realpath, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,10 +15,12 @@ describe("runClaudeReview", () => {
   let okCli: string;
   let slowCli: string;
   let argvFile: string;
+  let otherDir: string;
 
   beforeAll(async () => {
     binDir = await mkdtemp(join(tmpdir(), "fake-claude-"));
     argvFile = join(binDir, "argv.txt");
+    otherDir = await mkdtemp(join(tmpdir(), "fake-companion-"));
     okCli = join(binDir, "claude-ok");
     slowCli = join(binDir, "claude-slow");
 
@@ -72,6 +74,42 @@ describe("runClaudeReview", () => {
     });
     const argv = await readFile(argvFile, "utf8");
     expect(argv).toContain("duplicateGroups");
+  });
+
+  it("readOnly limits Claude to Read inside the given directories, with no MCP server", async () => {
+    await runClaudeReview({
+      prompt: "p",
+      claudeCliPath: okCli,
+      mcpServerCommand: "echo",
+      mcpServerArgs: [],
+      timeoutMs: 5_000,
+      cwd: binDir,
+      addDirs: [otherDir],
+      model: "sonnet",
+      readOnly: true,
+    });
+    const argv = (await readFile(argvFile, "utf8")).split("\n");
+    const after = (flag: string) => argv[argv.indexOf(flag) + 1];
+    expect(after("--model")).toBe("sonnet");
+    expect(after("--tools")).toBe("Read");
+    expect(after("--allowedTools")).toBe(
+      `Read(/${await realpath(binDir)}/**),Read(/${await realpath(otherDir)}/**)`,
+    );
+    expect(argv).toContain("--strict-mcp-config");
+    expect(argv.join("\n")).not.toContain("mcp__review__");
+  });
+
+  it("passes neither --model nor --tools by default", async () => {
+    await runClaudeReview({
+      prompt: "p",
+      claudeCliPath: okCli,
+      mcpServerCommand: "echo",
+      mcpServerArgs: [],
+      timeoutMs: 5_000,
+    });
+    const argv = (await readFile(argvFile, "utf8")).split("\n");
+    expect(argv).not.toContain("--model");
+    expect(argv).not.toContain("--tools");
   });
 
   it("sets timedOut when CLI exceeds timeout", async () => {

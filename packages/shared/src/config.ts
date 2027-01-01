@@ -14,6 +14,7 @@ const DEFAULT_TICKET_PATTERN = "[A-Z]+-\\d+";
 const DEFAULT_FALLBACK = "origin/develop";
 const DEFAULT_TIMEOUT_MS = 120_000;
 const DEFAULT_CLAUDE = "claude";
+const DEFAULT_ADDRESSED_REVIEW_MODEL = "sonnet";
 const DEFAULT_KNOWLEDGE_BASE_PATH = "knowledge-base";
 const DEFAULT_EMBEDDING_PROVIDER = "openai_compatible";
 const DEFAULT_EMBEDDING_BASE_URL = "https://api.openai.com/v1";
@@ -247,6 +248,8 @@ export function loadConfig(env: NodeJS.ProcessEnv): AppConfig {
     databaseUrl,
     worktreeRoot,
     claudeCliPath: env.CLAUDE_CLI_PATH ?? DEFAULT_CLAUDE,
+    addressedReviewModel:
+      env.ADDRESSED_REVIEW_MODEL?.trim() || DEFAULT_ADDRESSED_REVIEW_MODEL,
     knowledgeBasePath:
       env.KNOWLEDGE_BASE_PATH ?? DEFAULT_KNOWLEDGE_BASE_PATH,
     embedding: {

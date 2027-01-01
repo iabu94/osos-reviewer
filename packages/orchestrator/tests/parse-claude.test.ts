@@ -3,7 +3,10 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it, expect } from "vitest";
 import { NO_FINDINGS_SUMMARY } from "@osos-reviewer/shared";
-import { parseClaudeReviewOutput } from "../src/parse-claude.js";
+import {
+  parseClaudeEnvelope,
+  parseClaudeReviewOutput,
+} from "../src/parse-claude.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -48,5 +51,23 @@ describe("parseClaudeReviewOutput", () => {
     expect(parsed.ok).toBe(false);
     if (parsed.ok) return;
     expect(parsed.code).toBe("invalid_review_output");
+  });
+});
+
+describe("parseClaudeEnvelope", () => {
+  it("returns structured_output unchanged", () => {
+    const parsed = parseClaudeEnvelope('{"structured_output":{"verdicts":[]}}');
+    expect(parsed.ok).toBe(true);
+    if (!parsed.ok) return;
+    expect(parsed.structuredOutput).toEqual({ verdicts: [] });
+  });
+
+  it("fails when is_error is true", () => {
+    const parsed = parseClaudeEnvelope(
+      '{"is_error":true,"structured_output":{"verdicts":[]}}',
+    );
+    expect(parsed.ok).toBe(false);
+    if (parsed.ok) return;
+    expect(parsed.code).toBe("claude_envelope_error");
   });
 });

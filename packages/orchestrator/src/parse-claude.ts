@@ -89,9 +89,15 @@ function isEnvelopeError(envelope: ClaudeEnvelope): boolean {
   );
 }
 
-export function parseClaudeReviewOutput(
-  stdout: string,
-): ParseClaudeSuccess | ParseClaudeFailure {
+/** Unwraps the CLI envelope; the caller validates `structuredOutput`. */
+export function parseClaudeEnvelope(stdout: string):
+  | {
+      ok: true;
+      structuredOutput: unknown;
+      diagnostics: ReviewDiagnostics;
+      raw: unknown;
+    }
+  | ParseClaudeFailure {
   let raw: unknown;
   try {
     raw = JSON.parse(stdout.trim());
@@ -133,9 +139,26 @@ export function parseClaudeReviewOutput(
     };
   }
 
+  return {
+    ok: true,
+    structuredOutput: envelope.structured_output,
+    diagnostics,
+    raw,
+  };
+}
+
+export function parseClaudeReviewOutput(
+  stdout: string,
+): ParseClaudeSuccess | ParseClaudeFailure {
+  const envelope = parseClaudeEnvelope(stdout);
+  if (!envelope.ok) {
+    return envelope;
+  }
+  const { diagnostics, raw } = envelope;
+
   let report: ReviewReport;
   try {
-    report = parseReviewReport(envelope.structured_output);
+    report = parseReviewReport(envelope.structuredOutput);
   } catch (err) {
     const message =
       err instanceof ZodError ? err.message : "Invalid review output";
