@@ -242,6 +242,31 @@ describe("deliverAddressedOutcome", () => {
     expect((await failure(deliver(approved, opts))).reviewPosted).toBe(true);
   });
 
+  /** A GitHub that already has this review's result for `earlier`, with CRLF line endings. */
+  function withEarlierPost(earlier: AddressedOutcome) {
+    const body = renderAddressedBody("r1", earlier).replaceAll("\n", "\r\n");
+    return fakeGithub((c) =>
+      c.method === "GET" ? new Response(JSON.stringify([{ body }])) : undefined,
+    );
+  }
+
+  it.each([
+    ["approved", approved],
+    ["open", { ...open, open: [item({}, "Could not check whether the comments were addressed.")] }],
+  ])("does nothing when unchecked follows a posted %s result", async (_, earlier) => {
+    const { calls, opts } = withEarlierPost(earlier);
+    await deliver(unchecked, opts);
+    expect(reviewPosts(calls)).toEqual([]);
+    expect(labelCalls(calls)).toEqual([]);
+  });
+
+  it("sets the labels when unchecked follows its own post", async () => {
+    const { calls, opts } = withEarlierPost(unchecked);
+    await deliver(unchecked, opts);
+    expect(reviewPosts(calls)).toEqual([]);
+    expect(labelCalls(calls)).toEqual(OPEN_LABELS);
+  });
+
   it("ignores the marker of another review and quoted markers", async () => {
     const { calls, opts } = fakeGithub((c) =>
       c.method === "GET"

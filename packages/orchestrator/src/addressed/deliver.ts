@@ -14,6 +14,8 @@ import type { OpenItem } from "./verdicts.js";
 
 const MAX_LISTED = 100;
 const MAX_REASON_CHARS = 300;
+/** Begins every "could not check" result, and tells it apart from a verdict already posted. */
+const UNCHECKED_HEADLINE = withOrPrefix("Could not check whether the comments were addressed.");
 
 export class AddressedDeliveryError extends GithubDeliveryError {
   constructor(
@@ -48,7 +50,7 @@ function openLine({ comment, reason }: OpenItem): string {
 function summary(outcome: AddressedOutcome): string[] {
   if (outcome.kind === "unchecked") {
     return [
-      withOrPrefix(`Could not check whether the comments were addressed. ${outcome.reason}`),
+      `${UNCHECKED_HEADLINE} ${outcome.reason}`,
       "",
       `Add the \`${AGENT_REVIEW_ADDRESSED_LABEL}\` label again to retry.`,
     ];
@@ -79,19 +81,28 @@ export function renderAddressedBody(reviewId: string, outcome: AddressedOutcome)
   return [marker(reviewId), "", ...summary(outcome)].join("\n");
 }
 
-/** Posts the review unless an earlier call already did. */
+/**
+ * Posts the review unless an earlier call already did. False when the outcome is
+ * `unchecked` but a verdict is already posted, which must then stand.
+ */
 async function postReviewOnce(
   prUrl: string,
   reviewId: string,
   outcome: AddressedOutcome,
   opts: GithubApiOpts,
-): Promise<void> {
+): Promise<boolean> {
   const { owner, repo, number } = parsePrUrl(prUrl);
   const url = `https://api.github.com/repos/${owner}/${repo}/pulls/${number}/reviews`;
 
   const existing = await fetchAllPages<{ body?: string | null }>(`${url}?per_page=100`, opts);
-  if (existing.some((r) => r.body?.startsWith(marker(reviewId)))) {
-    return;
+  const own = marker(reviewId);
+  const posted = existing.flatMap((r) => (r.body?.startsWith(own) ? [r.body] : []));
+  if (posted.length > 0) {
+    // The response to an earlier verdict can be lost, leaving the caller to report `unchecked`.
+    return (
+      outcome.kind !== "unchecked" ||
+      posted.every((b) => b.slice(own.length).trimStart().startsWith(UNCHECKED_HEADLINE))
+    );
   }
 
   const body = renderAddressedBody(reviewId, outcome);
@@ -120,11 +131,12 @@ async function postReviewOnce(
   if (!res.ok) {
     throw new GithubDeliveryError(`create review failed with status ${res.status}`);
   }
+  return true;
 }
 
 /**
  * Posts the outcome as a review, then sets the labels. Safe to call again with
- * the same `reviewId`.
+ * the same `reviewId`: `unchecked` after a posted verdict changes nothing.
  */
 export async function deliverAddressedOutcome(
   input: { prUrl: string; reviewId: string; outcome: AddressedOutcome },
@@ -133,8 +145,11 @@ export async function deliverAddressedOutcome(
   const { prUrl, reviewId, outcome } = input;
   let reviewPosted = false;
   try {
-    await postReviewOnce(prUrl, reviewId, outcome, opts);
+    const applies = await postReviewOnce(prUrl, reviewId, outcome, opts);
     reviewPosted = true;
+    if (!applies) {
+      return;
+    }
     if (outcome.kind === "approved") {
       await addPrLabel(prUrl, AGENT_REVIEW_APPROVED_LABEL, opts);
       await removePrLabel(prUrl, ORP_REVIEW_PENDING_LABEL, opts);
