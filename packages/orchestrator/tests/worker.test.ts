@@ -16,7 +16,7 @@ import type { Pool } from "pg";
 import { GithubDeliveryError } from "../src/github-review.js";
 import type { GithubReviewPoster } from "../src/github-review.js";
 import { createReviewWorker } from "../src/worker.js";
-import type { AddressedReviewJob } from "../src/addressed/job.js";
+import { createAddressedReviewJob, type AddressedReviewJob } from "../src/addressed/job.js";
 import type { ReviewDeps } from "../src/review.js";
 
 const url = resolveTestDatabaseUrl();
@@ -389,7 +389,7 @@ describeDb("createReviewWorker", () => {
     await worker.drain();
     expect(logger.info).toHaveBeenCalledWith(
       "review started",
-      expect.objectContaining({ reviewId, prUrl }),
+      expect.objectContaining({ reviewId, prUrl, kind: "full" }),
     );
     expect(logger.info).toHaveBeenCalledWith(
       "review finished",
@@ -828,6 +828,7 @@ describeDb("createReviewWorker", () => {
       const buildReviewDeps = vi.fn(async () => fakeDeps);
       const postReview = vi.fn();
       const messenger = createFakeTeamsMessenger();
+      const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
       const addressedJob = fakeAddressedJob(async ({ reviewId }) => ({
         reviewId,
         status,
@@ -841,6 +842,7 @@ describeDb("createReviewWorker", () => {
         runReview,
         buildReviewDeps,
         addressedJob,
+        logger,
       });
       const { reviewId } = await worker.enqueue({
         prUrl,
@@ -850,8 +852,16 @@ describeDb("createReviewWorker", () => {
       });
       await worker.drain();
 
+      expect(logger.info).toHaveBeenCalledWith(
+        "review started",
+        expect.objectContaining({ reviewId, kind: "addressed" }),
+      );
       expect(addressedJob.run).toHaveBeenCalledTimes(1);
-      expect(addressedJob.run).toHaveBeenCalledWith({ prUrl, reviewId });
+      expect(addressedJob.run).toHaveBeenCalledWith({
+        prUrl,
+        reviewId,
+        isCurrent: expect.any(Function),
+      });
       expect(runReview).not.toHaveBeenCalled();
       expect(buildReviewDeps).not.toHaveBeenCalled();
       expect(postReview).not.toHaveBeenCalled();
@@ -892,6 +902,95 @@ describeDb("createReviewWorker", () => {
     gate.resolve();
     await worker.drain();
     expect(addressedJob.run).toHaveBeenCalledTimes(1);
+  });
+
+  describe("overlapping addressed jobs", () => {
+    const otherPr = "https://github.com/acme/be/pull/2";
+
+    /** A worker running the real job, whose checks each wait for `finish(reviewId)`. */
+    function setup(maxConcurrent: number) {
+      const gates = new Map<string, ReturnType<typeof deferred<void>>>();
+      const gate = (reviewId: string) => {
+        if (!gates.has(reviewId)) gates.set(reviewId, deferred<void>());
+        return gates.get(reviewId)!;
+      };
+      const checked: string[] = [];
+      const delivered: string[] = [];
+      const worker = createReviewWorker({
+        pool,
+        config: baseConfig(),
+        messenger: createFakeTeamsMessenger(),
+        runReview: vi.fn(),
+        buildReviewDeps: async () => fakeDeps,
+        addressedJob: createAddressedReviewJob({
+          check: async ({ reviewId }) => {
+            checked.push(reviewId);
+            await gate(reviewId).promise;
+            return { kind: "approved", headSha: "abc", checked: 1 };
+          },
+          deliver: async ({ reviewId }) => void delivered.push(reviewId),
+          clearLabels: async () => {},
+          retryMax: 0,
+          logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        }),
+        logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn() },
+        maxConcurrent,
+      });
+      const add = (reviewId: string, url = prUrl) =>
+        worker.enqueue({ prUrl: url, idempotencyKey: reviewId, reviewId, kind: "addressed" });
+      const row = (reviewId: string) => getReviewByIdempotencyKey(pool, reviewId);
+      const finish = async (reviewId: string) => {
+        gate(reviewId).resolve();
+        await vi.waitFor(async () =>
+          expect((await row(reviewId))?.status).toMatch(/completed|failed/),
+        );
+      };
+      const started = (...ids: string[]) => vi.waitFor(() => expect(checked).toEqual(ids));
+      return { worker, add, finish, started, row, checked, delivered };
+    }
+
+    it.each([
+      ["the older ends first", ["old", "new"]],
+      ["the newest ends first", ["new", "old"]],
+    ])("only the newest delivers when %s", async (_name, order) => {
+      const t = setup(2);
+      await t.add("old");
+      await t.started("old");
+      await t.add("new", prUrl.replace("acme/be", "Acme/BE"));
+      await t.started("old", "new");
+      for (const id of order) await t.finish(id);
+      await t.worker.drain();
+
+      expect(t.delivered).toEqual(["new"]);
+      expect(await t.row("old")).toMatchObject({ status: "failed", error_code: "superseded" });
+      expect((await t.row("new"))?.status).toBe("completed");
+    });
+
+    it("does not check a job superseded while it waits for a slot", async () => {
+      const t = setup(1);
+      await t.add("other", otherPr);
+      await t.started("other");
+      await t.add("old");
+      await t.add("new");
+      for (const id of ["other", "old", "new"]) await t.finish(id);
+      await t.worker.drain();
+
+      expect(t.checked).toEqual(["other", "new"]);
+      expect(t.delivered).toEqual(["other", "new"]);
+      expect((await t.row("old"))?.error_code).toBe("superseded");
+    });
+
+    it("lets jobs of different PRs and later jobs of the same PR deliver", async () => {
+      const t = setup(2);
+      await t.add("one");
+      await t.add("other", otherPr);
+      await t.finish("one");
+      await t.finish("other");
+      await t.add("later");
+      await t.finish("later");
+      await t.worker.drain();
+      expect(t.delivered).toEqual(["one", "other", "later"]);
+    });
   });
 
   it("rejects an addressed job when none is configured, writing no row", async () => {
@@ -938,7 +1037,9 @@ describeDb("createReviewWorker", () => {
     await worker.drain();
 
     expect(addressedJob.run).toHaveBeenCalledTimes(2);
-    expect(addressedJob.run).toHaveBeenCalledWith({ prUrl, reviewId: first.reviewId });
+    expect(addressedJob.run).toHaveBeenCalledWith(
+      expect.objectContaining({ prUrl, reviewId: first.reviewId }),
+    );
     expect(logger.error).toHaveBeenCalledWith(
       "could not mark review running",
       expect.objectContaining({ reviewId: first.reviewId, err: "connection reset" }),

@@ -64,6 +64,7 @@ function setup(opts: {
   const clearLabels = vi.fn(async (_prUrl: string) => {});
   const logger = { info: vi.fn(), warn: vi.fn(), error: vi.fn() };
   const sleep = vi.fn(async (_ms: number) => {});
+  const isCurrent = vi.fn(() => true);
   const job = createAddressedReviewJob({
     check,
     deliver,
@@ -72,7 +73,8 @@ function setup(opts: {
     logger,
     sleep,
   });
-  return { job, check, deliver, delivered, clearLabels, logger, sleep };
+  const run = () => job.run({ ...request, isCurrent });
+  return { job, run, isCurrent, check, deliver, delivered, clearLabels, logger, sleep };
 }
 
 const down = (reviewPosted = false) => new AddressedDeliveryError("status 500", reviewPosted);
@@ -80,7 +82,7 @@ const down = (reviewPosted = false) => new AddressedDeliveryError("status 500", 
 describe("createAddressedReviewJob", () => {
   it("checks again after a retryable failure and delivers only the final outcome", async () => {
     const t = setup({ outcomes: [timedOut, approved] });
-    const result = await t.job.run(request);
+    const result = await t.run();
     expect(t.check).toHaveBeenCalledTimes(2);
     expect(t.check).toHaveBeenCalledWith(request);
     expect(t.delivered).toEqual([approved]);
@@ -91,7 +93,7 @@ describe("createAddressedReviewJob", () => {
 
   it("delivers a non-retryable unchecked outcome after one check", async () => {
     const t = setup({ outcomes: [noComments] });
-    await t.job.run(request);
+    await t.run();
     expect(t.check).toHaveBeenCalledTimes(1);
     expect(t.delivered).toEqual([noComments]);
   });
@@ -99,7 +101,7 @@ describe("createAddressedReviewJob", () => {
   it("stops checking after retryMax retries and delivers the last outcome", async () => {
     const last: AddressedOutcome = { ...timedOut, code: "new_comments" };
     const t = setup({ outcomes: [timedOut, timedOut, last, approved], retryMax: 2 });
-    const result = await t.job.run(request);
+    const result = await t.run();
     expect(t.check).toHaveBeenCalledTimes(3);
     expect(t.delivered).toEqual([last]);
     expect(t.sleep.mock.calls).toEqual([[1000], [2000]]);
@@ -108,7 +110,7 @@ describe("createAddressedReviewJob", () => {
 
   it("retries delivery without checking again", async () => {
     const t = setup({ failures: [down(), down()] });
-    const result = await t.job.run(request);
+    const result = await t.run();
     expect(t.check).toHaveBeenCalledTimes(1);
     expect(t.delivered).toEqual([approved, approved, approved]);
     expect(t.sleep.mock.calls).toEqual([[1000], [2000]]);
@@ -123,7 +125,7 @@ describe("createAddressedReviewJob", () => {
     "tries once to post 'could not check' when nothing was posted ($name)",
     async ({ fallback }) => {
       const t = setup({ failures: [down(), down(), fallback], retryMax: 1 });
-      const result = await t.job.run(request);
+      const result = await t.run();
       expect(t.delivered).toEqual([approved, approved, notPosted]);
       expect(result).toEqual({
         reviewId: "rev1",
@@ -135,7 +137,7 @@ describe("createAddressedReviewJob", () => {
 
   it("treats an unknown delivery error as nothing posted", async () => {
     const t = setup({ failures: [new Error("socket hang up")], retryMax: 0 });
-    const result = await t.job.run(request);
+    const result = await t.run();
     expect(t.delivered).toEqual([approved, notPosted]);
     expect(result.error).toEqual({ code: "github_delivery_failed", message: "socket hang up" });
   });
@@ -145,7 +147,7 @@ describe("createAddressedReviewJob", () => {
     { name: "only on an earlier attempt", failures: [down(true), down(false)] },
   ])("posts no fallback when a review was posted $name", async ({ failures }) => {
     const t = setup({ failures, retryMax: 1 });
-    const result = await t.job.run(request);
+    const result = await t.run();
     expect(t.delivered).toEqual([approved, approved]);
     expect(result.status).toBe("failed");
     expect(result.error?.code).toBe("github_delivery_failed");
@@ -156,7 +158,7 @@ describe("createAddressedReviewJob", () => {
     { outcome: open, summary: "1 of 3 checked comments still open." },
   ])("reports a delivered $outcome.kind outcome as completed", async ({ outcome, summary }) => {
     const t = setup({ outcomes: [outcome] });
-    expect(await t.job.run(request)).toEqual({
+    expect(await t.run()).toEqual({
       reviewId: "rev1",
       status: "completed",
       report: { summary, findings: [] },
@@ -165,7 +167,7 @@ describe("createAddressedReviewJob", () => {
 
   it("reports an unchecked outcome as failed with its code", async () => {
     const t = setup({ outcomes: [noComments] });
-    expect(await t.job.run(request)).toEqual({
+    expect(await t.run()).toEqual({
       reviewId: "rev1",
       status: "failed",
       error: { code: "no_comments", message: "There are no comments on this PR to check." },
@@ -175,11 +177,65 @@ describe("createAddressedReviewJob", () => {
   it("delivers 'could not check' when the check itself throws", async () => {
     const t = setup();
     t.check.mockRejectedValueOnce(new Error("no deps"));
-    const result = await t.job.run(request);
+    const result = await t.run();
     expect(t.delivered).toEqual([
       { kind: "unchecked", code: "check_failed", reason: "The check failed.", retryable: false },
     ]);
     expect(result.error?.code).toBe("check_failed");
+  });
+
+  const superseded = {
+    reviewId: "rev1",
+    status: "failed",
+    error: { code: "superseded", message: "A newer re-check of this PR replaced this one." },
+  };
+
+  it("neither checks nor delivers when superseded while queued", async () => {
+    const t = setup();
+    t.isCurrent.mockReturnValue(false);
+    expect(await t.run()).toEqual(superseded);
+    expect(t.check).not.toHaveBeenCalled();
+    expect(t.deliver).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { name: "approves", outcome: approved },
+    { name: "fails", outcome: noComments },
+    { name: "could be retried", outcome: timedOut },
+  ])("delivers nothing when superseded during a check that $name", async ({ outcome }) => {
+    const t = setup({ outcomes: [outcome, approved] });
+    t.check.mockImplementationOnce(async () => {
+      t.isCurrent.mockReturnValue(false);
+      return outcome;
+    });
+    expect(await t.run()).toEqual(superseded);
+    expect(t.check).toHaveBeenCalledTimes(1);
+    expect(t.deliver).not.toHaveBeenCalled();
+  });
+
+  it("does not check again when superseded while waiting to", async () => {
+    const t = setup({ outcomes: [timedOut, approved] });
+    t.sleep.mockImplementationOnce(async () => void t.isCurrent.mockReturnValue(false));
+    expect(await t.run()).toEqual(superseded);
+    expect(t.check).toHaveBeenCalledTimes(1);
+    expect(t.deliver).not.toHaveBeenCalled();
+  });
+
+  it("stops delivering when superseded between attempts", async () => {
+    const t = setup({ failures: [down()] });
+    t.sleep.mockImplementationOnce(async () => void t.isCurrent.mockReturnValue(false));
+    expect(await t.run()).toEqual(superseded);
+    expect(t.delivered).toEqual([approved]);
+  });
+
+  it("posts no fallback when superseded during the last attempt", async () => {
+    const t = setup({ retryMax: 0 });
+    t.deliver.mockImplementationOnce(async () => {
+      t.isCurrent.mockReturnValue(false);
+      throw down();
+    });
+    expect(await t.run()).toEqual(superseded);
+    expect(t.deliver).toHaveBeenCalledTimes(1);
   });
 
   it("warns instead of throwing when labels cannot be cleared", async () => {

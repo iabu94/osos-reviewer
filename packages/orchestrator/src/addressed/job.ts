@@ -6,10 +6,12 @@ import { AddressedDeliveryError } from "./deliver.js";
 
 export type AddressedReviewJob = {
   clearLabels(prUrl: string): Promise<void>; // logs a warning instead of throwing
-  run(request: { prUrl: string; reviewId: string }): Promise<ReviewResult>; // never throws
+  run(request: Request & { isCurrent: IsCurrent }): Promise<ReviewResult>; // never throws
 };
 
 type Request = { prUrl: string; reviewId: string };
+/** False once a newer re-check of the same PR was requested; this one must then stay silent. */
+type IsCurrent = () => boolean;
 
 const CHECK_FAILED: AddressedOutcome = {
   kind: "unchecked",
@@ -44,6 +46,14 @@ function toResult(reviewId: string, outcome: AddressedOutcome): ReviewResult {
   return { reviewId, status: "completed", report: { summary, findings: [] } };
 }
 
+function supersededResult(reviewId: string): ReviewResult {
+  return {
+    reviewId,
+    status: "failed",
+    error: { code: "superseded", message: "A newer re-check of this PR replaced this one." },
+  };
+}
+
 /** Retries the check and the delivery separately, so a delivery failure never re-runs Claude. */
 export function createAddressedReviewJob(deps: {
   check: (request: Request) => Promise<AddressedOutcome>;
@@ -72,6 +82,7 @@ export function createAddressedReviewJob(deps: {
   const deliver = async (
     request: Request,
     outcome: AddressedOutcome,
+    isCurrent: IsCurrent,
   ): Promise<ReviewResult> => {
     const { reviewId } = request;
     let reviewPosted = false;
@@ -79,6 +90,9 @@ export function createAddressedReviewJob(deps: {
     for (let attempt = 0; attempt <= retryMax; attempt++) {
       if (attempt > 0) {
         await sleep(backoffMs(attempt - 1));
+      }
+      if (!isCurrent()) {
+        return supersededResult(reviewId);
       }
       try {
         await deps.deliver({ ...request, outcome });
@@ -89,6 +103,9 @@ export function createAddressedReviewJob(deps: {
         message = errorMessage(err);
         logger.error("addressed delivery failed", { reviewId, err: message });
       }
+    }
+    if (!isCurrent()) {
+      return supersededResult(reviewId);
     }
     if (!reviewPosted) {
       try {
@@ -119,7 +136,10 @@ export function createAddressedReviewJob(deps: {
       }
     },
 
-    async run(request) {
+    async run({ isCurrent, ...request }) {
+      if (!isCurrent()) {
+        return supersededResult(request.reviewId);
+      }
       let outcome = await check(request);
       for (
         let attempt = 0;
@@ -127,9 +147,12 @@ export function createAddressedReviewJob(deps: {
         attempt++
       ) {
         await sleep(backoffMs(attempt));
+        if (!isCurrent()) {
+          return supersededResult(request.reviewId);
+        }
         outcome = await check(request);
       }
-      return deliver(request, outcome);
+      return deliver(request, outcome, isCurrent);
     },
   };
 }

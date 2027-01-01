@@ -128,6 +128,8 @@ export function createReviewWorker(deps: ReviewWorkerDeps): ReviewWorker {
   const logger = deps.logger ?? createLogger();
   const semaphore = new Semaphore(maxConcurrent);
   const inFlight = new Set<Promise<void>>();
+  /** Newest addressed reviewId per lower-cased PR URL, while that job is in flight. */
+  const newestAddressed = new Map<string, string>();
 
   const terminalizeUnexpectedError = async (
     reviewId: string,
@@ -273,7 +275,8 @@ export function createReviewWorker(deps: ReviewWorkerDeps): ReviewWorker {
     // Before waiting for a slot, so stale labels do not stay on the PR while queued.
     await addressedJob?.clearLabels(prUrl);
     await semaphore.acquire();
-    logger.info("review started", { reviewId, prUrl, source });
+    const kind: ReviewKind = addressedJob ? "addressed" : "full";
+    logger.info("review started", { reviewId, prUrl, source, kind });
     try {
       let last: ReviewResult;
       if (addressedJob) {
@@ -282,7 +285,11 @@ export function createReviewWorker(deps: ReviewWorkerDeps): ReviewWorker {
           const message = err instanceof Error ? err.message : String(err);
           logger.error("could not mark review running", { reviewId, err: message });
         });
-        last = await addressedJob.run({ prUrl, reviewId });
+        last = await addressedJob.run({
+          prUrl,
+          reviewId,
+          isCurrent: () => newestAddressed.get(prUrl.toLowerCase()) === reviewId,
+        });
       } else {
         last = await runFullReview(reviewId, prUrl, teamsConversationRef, source);
       }
@@ -311,6 +318,10 @@ export function createReviewWorker(deps: ReviewWorkerDeps): ReviewWorker {
     source: ReviewTriggerSource,
     addressedJob: AddressedReviewJob | undefined,
   ) => {
+    const prKey = prUrl.toLowerCase();
+    if (addressedJob) {
+      newestAddressed.set(prKey, reviewId);
+    }
     const job = runJob(reviewId, prUrl, teamsConversationRef, source, addressedJob)
       .catch((err: unknown) => {
         // runJob already terminalizes its own errors; this guards the process
@@ -320,6 +331,9 @@ export function createReviewWorker(deps: ReviewWorkerDeps): ReviewWorker {
       })
       .finally(() => {
         inFlight.delete(job);
+        if (newestAddressed.get(prKey) === reviewId) {
+          newestAddressed.delete(prKey);
+        }
       });
     inFlight.add(job);
   };
